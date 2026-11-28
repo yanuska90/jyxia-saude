@@ -33,6 +33,7 @@ import urllib.request
 
 from fastapi import Request, Response
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 import uvicorn
 
@@ -63,14 +64,16 @@ from app.db.session import (  # noqa: E402
     create_session_factory,
 )
 from app.main import create_app  # noqa: E402
-import app.models.entities  # noqa: F401, E402
+from app.models.entities import AUDIT_SCHEMA_VERSION  # noqa: E402
 from app.repositories.identity import (  # noqa: E402
     IdentityAndSessionRepository,
     SecurityAuditRepository,
 )
 from app.repositories.institutional import (  # noqa: E402
+    GENESIS_AUDIT_HASH,
     OrganizationRepository,
     ProcessingQueueRepository,
+    compute_audit_event_hash,
 )
 from app.schemas.tenant import DocumentCaseCreateInput, TenantContext  # noqa: E402
 from app.services.institutional_service import InstitutionalService  # noqa: E402
@@ -1203,6 +1206,171 @@ def wait_for_cases_queue_drained(
     )
 
 
+_REQUIRED_RLS_SCENARIO_NAMES: tuple[str, ...] = (
+    "valid_session_correct_context",
+    "revoked_by_logout",
+    "revoked_by_rotation",
+    "nonexistent_session",
+    "invalid_hash",
+    "unauthorized_organization",
+    "forged_tenant_context",
+)
+
+
+def _extract_pg_exception_details(exc: BaseException) -> tuple[str | None, str]:
+    """Extract (sqlstate, primary_message) from a SQLAlchemy DBAPIError / psycopg exception."""
+    orig = getattr(exc, "orig", None) if isinstance(exc, DBAPIError) else None
+    target = orig if orig is not None else exc
+    sqlstate = getattr(target, "sqlstate", None) or getattr(target, "pgcode", None)
+    if sqlstate is not None:
+        sqlstate = str(sqlstate).strip().upper()
+    diag = getattr(target, "diag", None)
+    primary = getattr(diag, "message_primary", None) if diag is not None else None
+    if primary:
+        return sqlstate, str(primary).strip()
+    raw_msg = str(target).strip()
+    first_line = raw_msg.splitlines()[0].strip() if raw_msg else ""
+    return sqlstate, first_line
+
+
+def _validate_pg_definer_rejection_exception(
+    exc: BaseException,
+    *,
+    expected_message_substring: str,
+) -> dict[str, Any]:
+    """Validate that a PostgreSQL SECURITY DEFINER exception is strictly a P0001 auth/authz rejection.
+
+    Re-raises the exception if it is not a DBAPIError, if the connection was invalidated, if
+    SQLSTATE != 'P0001', if it is a sequence/hash mismatch, or if the primary message does not
+    contain the expected rejection reason.
+    """
+    if not isinstance(exc, DBAPIError) or getattr(exc, "connection_invalidated", False):
+        raise exc
+    sqlstate, primary_msg = _extract_pg_exception_details(exc)
+    lower_msg = primary_msg.lower()
+    if (
+        sqlstate != "P0001"
+        or "Audit append rejected:" not in primary_msg
+        or expected_message_substring not in primary_msg
+        or "sequence mismatch" in lower_msg
+        or "prev_event_hash mismatch" in lower_msg
+    ):
+        raise RuntimeError(
+            f"Unexpected PostgreSQL exception during SECURITY DEFINER audit probe: "
+            f"sqlstate={sqlstate!r}, message={primary_msg!r}, expected={expected_message_substring!r}"
+        ) from exc
+    return {
+        "blocked": True,
+        "sqlstate": sqlstate,
+        "expected_message": expected_message_substring,
+        "actual_message": primary_msg,
+    }
+
+
+def _validate_pg_rls_with_check_exception(exc: BaseException) -> dict[str, Any]:
+    """Validate that a cross-tenant INSERT failure is strictly a PostgreSQL RLS WITH CHECK violation (42501)."""
+    if not isinstance(exc, DBAPIError) or getattr(exc, "connection_invalidated", False):
+        raise exc
+    sqlstate, primary_msg = _extract_pg_exception_details(exc)
+    if sqlstate != "42501" or "row-level security policy" not in primary_msg.lower():
+        raise RuntimeError(
+            f"Unexpected PostgreSQL exception during RLS WITH CHECK probe: "
+            f"sqlstate={sqlstate!r}, message={primary_msg!r}"
+        ) from exc
+    return {
+        "blocked": True,
+        "sqlstate": sqlstate,
+        "expected_message": "new row violates row-level security policy",
+        "actual_message": primary_msg,
+    }
+
+
+def _build_valid_audit_append_params(
+    app_sess: Session,
+    *,
+    target_org: str,
+    actor_user: str,
+    event_type: str = "RLS_AUDIT_PROBE",
+) -> dict[str, Any]:
+    """Query the current tenant audit head as jyxia_app under valid tenant GUC and compute valid parameters."""
+    clear_pg_rls_context(app_sess)
+    apply_pg_rls_context(app_sess, organization_id=target_org, user_id=actor_user)
+    head_row = app_sess.execute(
+        text(
+            "SELECT sequence_number, event_hash "
+            "FROM public.audit_events "
+            "WHERE organization_id = :org_id "
+            "ORDER BY sequence_number DESC "
+            "LIMIT 1"
+        ),
+        {"org_id": target_org},
+    ).first()
+    app_sess.rollback()
+    next_seq = 1 if head_row is None else int(head_row[0]) + 1
+    prev_hash = GENESIS_AUDIT_HASH if head_row is None else str(head_row[1])
+    now_ts = datetime.now(timezone.utc)
+    payload_dict = {
+        "probe": True,
+        "administrative_only": True,
+        "clinical_approval": False,
+    }
+    ev_hash = compute_audit_event_hash(
+        schema_version=AUDIT_SCHEMA_VERSION,
+        organization_id=target_org,
+        sequence_number=next_seq,
+        actor_user_id=actor_user,
+        event_type=event_type,
+        target_entity_type="organization",
+        target_entity_id=target_org,
+        created_at=now_ts,
+        payload_json=payload_dict,
+        prev_event_hash=prev_hash,
+    )
+    return {
+        "p_id": new_uuid(),
+        "p_organization_id": target_org,
+        "p_schema_version": AUDIT_SCHEMA_VERSION,
+        "p_sequence_number": next_seq,
+        "p_actor_user_id": actor_user,
+        "p_event_type": event_type,
+        "p_target_entity_type": "organization",
+        "p_target_entity_id": target_org,
+        "p_payload_json": json.dumps(payload_dict, ensure_ascii=True),
+        "p_prev_event_hash": prev_hash,
+        "p_event_hash": ev_hash,
+        "p_created_at": now_ts,
+    }
+
+
+def _build_not_applicable_sqlite_rls_matrix() -> dict[str, Any]:
+    """Return explicit non-executed RLS matrix metadata when running in local SQLite mode."""
+    return {
+        "status": "not_applicable_sqlite",
+        "backend": "sqlite",
+        "current_user": "sqlite_local",
+        "force_rls_validated": False,
+        "scenarios": {
+            name: {
+                "status": "not_applicable_sqlite",
+                "backend": "sqlite",
+                "current_user": "sqlite_local",
+                "query_or_function": None,
+                "rows_returned": None,
+                "sqlstate": None,
+                "expected_message": None,
+                "evidence": "PostgreSQL RLS is not applicable to SQLite and was not executed.",
+            }
+            for name in _REQUIRED_RLS_SCENARIO_NAMES
+        },
+        "forged_tenant_controls": {
+            "session_gate_without_guc_blocked": "not_applicable_sqlite",
+            "same_tenant_read_with_forged_guc": "not_applicable_sqlite",
+            "cross_tenant_write_blocked": "not_applicable_sqlite",
+            "unauthorized_audit_append_blocked": "not_applicable_sqlite",
+        },
+    }
+
+
 UI_UPLOAD_CASE_CODE = "CASO-UI-UPLOAD-336"
 UI_UPLOAD_FILENAME = "solicitacao-ui-upload-336.pdf"
 SECONDARY_ORG_CASE_CODE = "CASO-ORG2-ISOLADO"
@@ -1768,7 +1936,439 @@ def _run_self_test_fail_closed() -> None:
         finally:
             wrong_engine.dispose()
 
+    _run_self_test_rls_verification_regressions()
+
     print("HARNESS_FAIL_CLOSED_SELF_TEST_OK")
+
+
+def _run_self_test_rls_verification_regressions() -> None:
+    """Verify dialect-aware RLS verification assertions, SQLSTATE P0001/42501 validators, and forged context classification."""
+    # 1. Verify REQUIRED_FORCE_RLS_TABLES contains the 15 mandatory tables
+    expected_15_tables = (
+        "organization_memberships",
+        "document_cases",
+        "documents",
+        "document_versions",
+        "processing_runs",
+        "extracted_fields",
+        "evidence_references",
+        "consistency_assessments",
+        "consistency_axis_results",
+        "consistency_axis_evidences",
+        "human_reviews",
+        "audit_events",
+        "external_identities",
+        "oidc_auth_states",
+        "auth_sessions",
+    )
+    assert len(REQUIRED_FORCE_RLS_TABLES) == 15, len(REQUIRED_FORCE_RLS_TABLES)
+    assert tuple(REQUIRED_FORCE_RLS_TABLES) == expected_15_tables, REQUIRED_FORCE_RLS_TABLES
+
+    # 2. Verify SQLite non-applicable matrix helper
+    sqlite_matrix = _build_not_applicable_sqlite_rls_matrix()
+    assert sqlite_matrix["status"] == "not_applicable_sqlite"
+    assert sqlite_matrix["backend"] == "sqlite"
+    assert sqlite_matrix["force_rls_validated"] is False
+    for sc_name in _REQUIRED_RLS_SCENARIO_NAMES:
+        assert sqlite_matrix["scenarios"][sc_name]["status"] == "not_applicable_sqlite"
+    for ctrl_val in sqlite_matrix["forged_tenant_controls"].values():
+        assert ctrl_val == "not_applicable_sqlite"
+
+    # 3. Verify _validate_pg_definer_rejection_exception (SQLSTATE P0001 + exact rejection message)
+    class _FakePgError(Exception):
+        def __init__(self, sqlstate: str | None, message: str) -> None:
+            super().__init__(message)
+            self.sqlstate = sqlstate
+            self.pgcode = sqlstate
+
+    def _make_dbapi_err(
+        sqlstate: str | None,
+        message: str,
+        *,
+        connection_invalidated: bool = False,
+    ) -> DBAPIError:
+        return DBAPIError(
+            "SELECT public.jyxia_append_audit_event(...)",
+            {},
+            _FakePgError(sqlstate, message),
+            connection_invalidated=connection_invalidated,
+        )
+
+    for expected_sub, full_msg in (
+        (
+            "Audit append rejected: authenticated session has been revoked",
+            "Audit append rejected: authenticated session has been revoked (explicit_logout)",
+        ),
+        (
+            "Audit append rejected: session_token_hash does not match any authenticated session",
+            "Audit append rejected: session_token_hash does not match any authenticated session",
+        ),
+        (
+            "Audit append rejected: runtime role requires valid authenticated session_token_hash proof",
+            "Audit append rejected: runtime role requires valid authenticated session_token_hash proof",
+        ),
+        (
+            "Audit append rejected: session active_organization_id",
+            "Audit append rejected: session active_organization_id (org-a) does not match target organization (org-b)",
+        ),
+    ):
+        res = _validate_pg_definer_rejection_exception(
+            _make_dbapi_err("P0001", full_msg),
+            expected_message_substring=expected_sub,
+        )
+        assert res["blocked"] is True
+        assert res["sqlstate"] == "P0001"
+        assert expected_sub in res["actual_message"]
+
+    # Unexpected SQLSTATEs must raise RuntimeError (never accepted as RLS block)
+    for bad_sqlstate in ("42601", "42P01", "08006", "40P01", "22P02", None):
+        try:
+            _validate_pg_definer_rejection_exception(
+                _make_dbapi_err(
+                    bad_sqlstate,
+                    "Audit append rejected: authenticated session has been revoked",
+                ),
+                expected_message_substring="Audit append rejected: authenticated session has been revoked",
+            )
+        except RuntimeError as exc:
+            assert "Unexpected PostgreSQL exception during SECURITY DEFINER audit probe" in str(exc)
+        else:
+            raise AssertionError(f"Expected RuntimeError for SQLSTATE {bad_sqlstate!r}")
+
+    # P0001 with unexpected message (sequence mismatch, hash mismatch, or different reason) must raise RuntimeError
+    for bad_msg in (
+        "Audit append rejected: Audit sequence mismatch: expected 2, got 999999",
+        "Audit sequence mismatch: expected 2, got 999999",
+        "Audit append rejected: Audit prev_event_hash mismatch",
+        "Audit append rejected: session_token_hash does not match any authenticated session",
+    ):
+        try:
+            _validate_pg_definer_rejection_exception(
+                _make_dbapi_err("P0001", bad_msg),
+                expected_message_substring="Audit append rejected: authenticated session has been revoked",
+            )
+        except RuntimeError as exc:
+            assert "Unexpected PostgreSQL exception during SECURITY DEFINER audit probe" in str(exc)
+        else:
+            raise AssertionError(f"Expected RuntimeError for unexpected P0001 message: {bad_msg!r}")
+
+    # Connection error / connection_invalidated=True or generic non-DBAPIError must not be swallowed
+    inv_err = _make_dbapi_err(
+        "P0001",
+        "Audit append rejected: authenticated session has been revoked",
+        connection_invalidated=True,
+    )
+    try:
+        _validate_pg_definer_rejection_exception(
+            inv_err,
+            expected_message_substring="Audit append rejected: authenticated session has been revoked",
+        )
+    except DBAPIError as exc:
+        assert exc is inv_err
+    else:
+        raise AssertionError("Expected connection_invalidated DBAPIError to be re-raised")
+
+    generic_err = RuntimeError("socket timeout during query")
+    try:
+        _validate_pg_definer_rejection_exception(
+            generic_err,
+            expected_message_substring="Audit append rejected: authenticated session has been revoked",
+        )
+    except RuntimeError as exc:
+        assert exc is generic_err
+    else:
+        raise AssertionError("Expected generic RuntimeError to be re-raised unchanged")
+
+    # 4. Verify _validate_pg_rls_with_check_exception (SQLSTATE 42501)
+    rls_check_res = _validate_pg_rls_with_check_exception(
+        _make_dbapi_err(
+            "42501",
+            'new row violates row-level security policy for table "document_cases"',
+        )
+    )
+    assert rls_check_res["blocked"] is True
+    assert rls_check_res["sqlstate"] == "42501"
+
+    for bad_code, bad_rls_msg in (
+        ("23505", 'new row violates row-level security policy for table "document_cases"'),
+        ("42501", "permission denied for table document_cases"),
+    ):
+        try:
+            _validate_pg_rls_with_check_exception(_make_dbapi_err(bad_code, bad_rls_msg))
+        except RuntimeError as exc:
+            assert "Unexpected PostgreSQL exception during RLS WITH CHECK probe" in str(exc)
+        else:
+            raise AssertionError(f"Expected RuntimeError for RLS check ({bad_code}, {bad_rls_msg})")
+
+    # 5. Verify _assert_database_audit_verification in SQLite and PostgreSQL modes
+    base_sessions = [
+        {
+            "session_id": "s1",
+            "active_organization_id": "org-a",
+            "auth_method": "oidc_pkce_mfa",
+            "acr": "urn:jyxia:loa:mfa",
+            "amr": ["pwd", "otp"],
+            "mfa_verified": True,
+            "revoked": True,
+            "revocation_reason": "rotated_on_organization_select",
+        },
+        {
+            "session_id": "s2",
+            "active_organization_id": "org-b",
+            "auth_method": "oidc_pkce_mfa",
+            "acr": "urn:jyxia:loa:mfa",
+            "amr": ["pwd", "otp"],
+            "mfa_verified": True,
+            "revoked": True,
+            "revocation_reason": "rotated_on_organization_select",
+        },
+        {
+            "session_id": "s3",
+            "active_organization_id": "org-a",
+            "auth_method": "oidc_pkce_mfa",
+            "acr": "urn:jyxia:loa:mfa",
+            "amr": ["pwd", "otp"],
+            "mfa_verified": True,
+            "revoked": True,
+            "revocation_reason": "explicit_logout",
+        },
+    ]
+
+    def _make_valid_pg_matrix() -> dict[str, Any]:
+        scenarios: dict[str, dict[str, Any]] = {}
+        for name in _REQUIRED_RLS_SCENARIO_NAMES:
+            scenarios[name] = {
+                "status": (
+                    "passed_with_documented_limitation"
+                    if name == "forged_tenant_context"
+                    else "passed"
+                ),
+                "backend": "postgresql",
+                "current_user": "jyxia_app",
+                "query_or_function": "probe",
+                "rows_returned": 0,
+                "sqlstate": "P0001",
+                "expected_message": "Audit append rejected:",
+                "evidence": "verified",
+            }
+        return {
+            "status": "passed_with_documented_limitation",
+            "backend": "postgresql",
+            "current_user": "jyxia_app",
+            "force_rls_validated": True,
+            "scenarios": scenarios,
+            "forged_tenant_controls": {
+                "session_gate_without_guc_blocked": "passed",
+                "same_tenant_read_with_forged_guc": "documented_limitation",
+                "cross_tenant_write_blocked": "passed",
+                "unauthorized_audit_append_blocked": "passed",
+            },
+        }
+
+    def _make_base_audit_ver(*, db_mode: str) -> dict[str, Any]:
+        is_pg = db_mode == "postgresql"
+        return {
+            "db_mode": db_mode,
+            "auth_mode": "keycloak_oidc_mfa" if is_pg else "preseeded_bff_session",
+            "oidc_consumed_states_count": 1,
+            "reviewer_sessions_total": 3,
+            "reviewer_active_unrevoked_sessions": 0,
+            "reviewer_rotated_sessions_count": 2,
+            "reviewer_logout_revoked_sessions_count": 1,
+            "reviewer_sessions": base_sessions,
+            "revoked_session_rls_blocked": True if is_pg else None,
+            "rls_proof_matrix": (
+                _make_valid_pg_matrix() if is_pg else _build_not_applicable_sqlite_rls_matrix()
+            ),
+            "security_audit_chain_valid": True,
+            "security_audit_event_count": 6,
+            "security_event_types_seen": [
+                "OIDC_LOGIN_STARTED",
+                "AUTH_LOGIN_SUCCEEDED",
+                "ORG_CONTEXT_SELECTED",
+                "CROSS_TENANT_ACCESS_DENIED",
+                "ORG_SELECTION_DENIED",
+                "AUTH_LOGOUT_SUCCEEDED",
+            ],
+            "active_member_org_ids": ["org-a", "org-b"],
+            "unassociated_org_has_membership": False,
+            "secondary_org_cases": [SECONDARY_ORG_CASE_CODE],
+            "ui_created_case": {
+                "case_id": "case-ui-1",
+                "case_code": UI_UPLOAD_CASE_CODE,
+                "readiness_state": "pendente",
+            },
+            "ui_uploaded_versions": [
+                {
+                    "version_id": "ver-ui-1",
+                    "version_number": 1,
+                    "original_filename": UI_UPLOAD_FILENAME,
+                    "mime_type": "application/pdf",
+                    "byte_size": 1024,
+                    "sha256_hex": "a" * 64,
+                }
+            ],
+            "expected_ui_upload_sha256": "a" * 64,
+            "expected_ui_upload_bytes": 1024,
+            "expected_ui_upload_filename": UI_UPLOAD_FILENAME,
+            "ui_processing_runs": [
+                {
+                    "run_id": "r1",
+                    "step_type": ProcessingStepType.VERIFY_OBJECT_INTEGRITY.value,
+                    "status": "succeeded",
+                    "has_active_lease": False,
+                },
+                {
+                    "run_id": "r2",
+                    "step_type": ProcessingStepType.EXTRACT_PDF_TEXT.value,
+                    "status": "succeeded",
+                    "has_active_lease": False,
+                },
+                {
+                    "run_id": "r3",
+                    "step_type": ProcessingStepType.COMPARE_CONSISTENCY.value,
+                    "status": "succeeded",
+                    "has_active_lease": False,
+                },
+            ],
+            "ui_assessments": [
+                {
+                    "assessment_id": "a1",
+                    "sequence": 1,
+                    "readiness_state": "pendente",
+                    "human_review_completed": False,
+                }
+            ],
+            "human_reviews_count": 4,
+        }
+
+    # SQLite baseline passes
+    sqlite_ver = _make_base_audit_ver(db_mode="sqlite_file")
+    _assert_database_audit_verification(
+        sqlite_ver,
+        require_postgres=False,
+        require_keycloak=False,
+        org_a_id="org-a",
+        org_b_id="org-b",
+        db_mode="sqlite_file",
+    )
+
+    # SQLite with revoked_session_rls_blocked=True MUST fail
+    bad_sqlite_true = {**sqlite_ver, "revoked_session_rls_blocked": True}
+    try:
+        _assert_database_audit_verification(
+            bad_sqlite_true,
+            require_postgres=False,
+            require_keycloak=False,
+            org_a_id="org-a",
+            org_b_id="org-b",
+            db_mode="sqlite_file",
+        )
+    except RuntimeError as exc:
+        assert "SQLite mode must never claim PostgreSQL RLS approval" in str(exc)
+    else:
+        raise AssertionError("Expected SQLite mode to reject revoked_session_rls_blocked=True")
+
+    # PostgreSQL baseline passes
+    pg_ver = _make_base_audit_ver(db_mode="postgresql")
+    _assert_database_audit_verification(
+        pg_ver,
+        require_postgres=True,
+        require_keycloak=True,
+        org_a_id="org-a",
+        org_b_id="org-b",
+        db_mode="postgresql",
+    )
+
+    # PostgreSQL with revoked_session_rls_blocked=None or False MUST fail
+    for bad_rls_flag in (None, False):
+        try:
+            _assert_database_audit_verification(
+                {**pg_ver, "revoked_session_rls_blocked": bad_rls_flag},
+                require_postgres=True,
+                require_keycloak=True,
+                org_a_id="org-a",
+                org_b_id="org-b",
+                db_mode="postgresql",
+            )
+        except RuntimeError as exc:
+            assert "Revoked session token was not blocked by PostgreSQL FORCE ROW LEVEL SECURITY!" in str(exc)
+        else:
+            raise AssertionError(f"Expected PG mode to reject revoked_session_rls_blocked={bad_rls_flag!r}")
+
+    # PostgreSQL with empty rls_proof_matrix MUST fail
+    try:
+        _assert_database_audit_verification(
+            {**pg_ver, "rls_proof_matrix": {}},
+            require_postgres=True,
+            require_keycloak=True,
+            org_a_id="org-a",
+            org_b_id="org-b",
+            db_mode="postgresql",
+        )
+    except RuntimeError as exc:
+        assert "Missing or empty rls_proof_matrix" in str(exc)
+    else:
+        raise AssertionError("Expected PG mode to reject empty rls_proof_matrix")
+
+    # PostgreSQL missing logout-revoked hash or rotation-revoked hash MUST fail
+    for missing_field, expected_err in (
+        ("reviewer_logout_revoked_sessions_count", "Expected explicit_logout revoked session"),
+        ("reviewer_rotated_sessions_count", "Expected >= 2 rotated sessions"),
+    ):
+        try:
+            _assert_database_audit_verification(
+                {**pg_ver, missing_field: 0},
+                require_postgres=True,
+                require_keycloak=True,
+                org_a_id="org-a",
+                org_b_id="org-b",
+                db_mode="postgresql",
+            )
+        except RuntimeError as exc:
+            assert expected_err in str(exc)
+        else:
+            raise AssertionError(f"Expected failure when {missing_field}=0")
+
+    # PostgreSQL with any scenario 'not_executed' or 'failed' MUST fail
+    for sc_name in _REQUIRED_RLS_SCENARIO_NAMES:
+        for bad_sc_status in ("not_executed", "failed"):
+            mut_matrix = _make_valid_pg_matrix()
+            mut_matrix["scenarios"][sc_name]["status"] = bad_sc_status
+            try:
+                _assert_database_audit_verification(
+                    {**pg_ver, "rls_proof_matrix": mut_matrix},
+                    require_postgres=True,
+                    require_keycloak=True,
+                    org_a_id="org-a",
+                    org_b_id="org-b",
+                    db_mode="postgresql",
+                )
+            except RuntimeError as exc:
+                assert f"PostgreSQL RLS scenario '{sc_name}' did not pass" in str(exc)
+            else:
+                raise AssertionError(
+                    f"Expected failure when scenario '{sc_name}' has status '{bad_sc_status}'"
+                )
+
+    # Scenario 7: if same_tenant_read_with_forged_guc is 'passed' instead of 'documented_limitation', MUST fail
+    bad_forged_matrix = _make_valid_pg_matrix()
+    bad_forged_matrix["forged_tenant_controls"]["same_tenant_read_with_forged_guc"] = "passed"
+    try:
+        _assert_database_audit_verification(
+            {**pg_ver, "rls_proof_matrix": bad_forged_matrix},
+            require_postgres=True,
+            require_keycloak=True,
+            org_a_id="org-a",
+            org_b_id="org-b",
+            db_mode="postgresql",
+        )
+    except RuntimeError as exc:
+        assert "Invalid forged_tenant_controls classification" in str(exc)
+    else:
+        raise AssertionError(
+            "Expected failure when same_tenant_read_with_forged_guc is falsely marked 'passed'"
+        )
 
 
 def _run_self_test_sqlite_lifecycle(
@@ -1909,6 +2509,20 @@ def _run_self_test_sqlite_lifecycle(
             assert final_snap[case_a_id]["latest_human_review_completed"] is True
             assert final_snap[case_b_id]["latest_readiness_state"] == "bloqueado"
             assert final_snap[case_b_id]["latest_human_review_completed"] is True
+
+            sqlite_audit_ver = _collect_database_audit_verification(
+                owner_engine=engine,
+                app_engine=engine,
+                report_meta=seeded,
+            )
+            assert sqlite_audit_ver["db_mode"] == "sqlite_file", sqlite_audit_ver
+            assert sqlite_audit_ver["revoked_session_rls_blocked"] is None, sqlite_audit_ver
+            assert (
+                sqlite_audit_ver["rls_proof_matrix"]["status"] == "not_applicable_sqlite"
+            ), sqlite_audit_ver
+            assert (
+                sqlite_audit_ver["rls_proof_matrix"]["force_rls_validated"] is False
+            ), sqlite_audit_ver
         finally:
             stop_info = _stop_worker_subprocess(
                 worker_proc,
@@ -2315,15 +2929,21 @@ def _collect_database_audit_verification(
             {"uid": reviewer_id},
         ).fetchall()
         sessions_list: list[dict[str, Any]] = []
-        last_revoked_hash: str | None = None
+        logout_revoked_hashes: list[str] = []
+        rotated_revoked_hashes: list[str] = []
         for sr in sess_rows:
             raw_amr = sr[4]
             if isinstance(raw_amr, str):
                 with contextlib.suppress(Exception):
                     raw_amr = json.loads(raw_amr)
             amr_list = list(raw_amr) if isinstance(raw_amr, (list, tuple)) else []
+            rev_reason = str(sr[7]) if sr[7] is not None else None
+            tok_hash = str(sr[8])
             if sr[6] is not None:
-                last_revoked_hash = str(sr[8])
+                if rev_reason == "explicit_logout":
+                    logout_revoked_hashes.append(tok_hash)
+                elif rev_reason == "rotated_on_organization_select":
+                    rotated_revoked_hashes.append(tok_hash)
             sessions_list.append(
                 {
                     "session_id": str(sr[0]),
@@ -2333,7 +2953,7 @@ def _collect_database_audit_verification(
                     "amr": amr_list,
                     "mfa_verified": sr[5] is not None,
                     "revoked": sr[6] is not None,
-                    "revocation_reason": str(sr[7]) if sr[7] is not None else None,
+                    "revocation_reason": rev_reason,
                 }
             )
         active_unrevoked_sessions = [s for s in sessions_list if not s["revoked"]]
@@ -2495,29 +3115,501 @@ def _collect_database_audit_verification(
     finally:
         db.close()
 
-    # Verify revoked session is blocked under jyxia_app FORCE RLS in PostgreSQL
-    revoked_session_rls_blocked = True
-    if last_revoked_hash and app_engine.dialect.name == "postgresql":
+    # Verify revoked sessions (both explicit_logout and rotated_on_organization_select) and the 7-scenario
+    # RLS proof matrix under least-privilege runtime role jyxia_app in PostgreSQL 16.
+    # In SQLite mode, revoked_session_rls_blocked MUST be None and rls_proof_matrix MUST be marked
+    # 'not_applicable_sqlite' (never claiming PostgreSQL FORCE RLS approval on SQLite).
+    revoked_session_rls_blocked: bool | None = None
+    rls_proof_matrix: dict[str, Any]
+    valid_seed_hash = str(report_meta.get("session_token_hash") or "")
+    seed_actor_id = str(report_meta.get("seed_operator_user_id") or reviewer_id)
+
+    if app_engine.dialect.name != "postgresql":
+        revoked_session_rls_blocked = None
+        rls_proof_matrix = _build_not_applicable_sqlite_rls_matrix()
+    elif not logout_revoked_hashes or not rotated_revoked_hashes or not valid_seed_hash:
+        revoked_session_rls_blocked = False
+        rls_proof_matrix = {
+            "status": "failed",
+            "backend": "postgresql",
+            "current_user": "jyxia_app",
+            "force_rls_validated": False,
+            "reason": "missing_required_session_hashes_for_rls_matrix",
+            "has_logout_revoked_hash": bool(logout_revoked_hashes),
+            "has_rotated_revoked_hash": bool(rotated_revoked_hashes),
+            "has_valid_seed_hash": bool(valid_seed_hash),
+            "scenarios": {
+                name: {
+                    "status": "not_executed",
+                    "backend": "postgresql",
+                    "current_user": "jyxia_app",
+                    "query_or_function": None,
+                    "rows_returned": None,
+                    "sqlstate": None,
+                    "expected_message": None,
+                    "evidence": "Not executed due to missing required session hashes.",
+                }
+                for name in _REQUIRED_RLS_SCENARIO_NAMES
+            },
+            "forged_tenant_controls": {
+                "session_gate_without_guc_blocked": "not_executed",
+                "same_tenant_read_with_forged_guc": "not_executed",
+                "cross_tenant_write_blocked": "not_executed",
+                "unauthorized_audit_append_blocked": "not_executed",
+            },
+        }
+    else:
+        revoked_session_rls_blocked = False
+        logout_hash = logout_revoked_hashes[-1]
+        rotated_hash = rotated_revoked_hashes[-1]
         app_sess = create_session_factory(app_engine)()
         try:
-            apply_pg_identity_context(app_sess, session_token_hash=last_revoked_hash)
-            apply_pg_rls_context(app_sess, organization_id=org_a_id, user_id=reviewer_id)
-            vis_sess = int(
+            pg_current_user = str(
+                app_sess.execute(text("SELECT current_user")).scalar() or ""
+            ).strip()
+            app_sess.rollback()
+            if pg_current_user != "jyxia_app":
+                raise RuntimeError(
+                    f"RLS proof matrix must run strictly as 'jyxia_app', got '{pg_current_user}'."
+                )
+
+            def _probe_definer_audit_append(
+                *,
+                ctx_org: str | None,
+                ctx_user: str | None,
+                ctx_sess_hash: str | None,
+                target_org: str,
+                actor_user: str,
+                expected_message_substring: str,
+            ) -> dict[str, Any]:
+                params = _build_valid_audit_append_params(
+                    app_sess,
+                    target_org=target_org,
+                    actor_user=actor_user,
+                )
+                clear_pg_rls_context(app_sess)
+                apply_pg_rls_context(app_sess, organization_id=ctx_org, user_id=ctx_user)
+                if ctx_sess_hash is not None:
+                    apply_pg_identity_context(app_sess, session_token_hash=ctx_sess_hash)
+                try:
+                    app_sess.execute(
+                        text(
+                            "SELECT public.jyxia_append_audit_event("
+                            ":p_id, :p_organization_id, :p_schema_version, :p_sequence_number, "
+                            ":p_actor_user_id, :p_event_type, :p_target_entity_type, "
+                            ":p_target_entity_id, :p_payload_json, :p_prev_event_hash, "
+                            ":p_event_hash, :p_created_at)"
+                        ),
+                        params,
+                    )
+                    app_sess.rollback()
+                except BaseException as exc:
+                    app_sess.rollback()
+                    return _validate_pg_definer_rejection_exception(
+                        exc,
+                        expected_message_substring=expected_message_substring,
+                    )
+                return {
+                    "blocked": False,
+                    "sqlstate": None,
+                    "expected_message": expected_message_substring,
+                    "actual_message": "public.jyxia_append_audit_event unexpectedly succeeded",
+                }
+
+            def _verify_blocked_session_hash(
+                candidate_hash: str,
+                *,
+                scenario_label: str,
+                expected_definer_msg: str,
+            ) -> dict[str, Any]:
+                # A. Without manual org GUC (application session gate): get_session_with_identity returns None,
+                #    app.current_organization_id remains empty, and document_cases returns 0 rows.
+                clear_pg_rls_context(app_sess)
+                resolved = IdentityAndSessionRepository.get_session_with_identity(
+                    app_sess, session_token_hash=candidate_hash
+                )
+                org_guc_after_lookup = str(
+                    app_sess.execute(
+                        text("SELECT COALESCE(current_setting('app.current_organization_id', true), '')")
+                    ).scalar()
+                    or ""
+                )
+                cases_via_auth = int(
+                    app_sess.execute(
+                        text("SELECT count(*) FROM document_cases WHERE organization_id = :oid"),
+                        {"oid": org_a_id},
+                    ).scalar()
+                    or 0
+                )
+                # B. Direct SELECT on auth_sessions & external_identities even if org/user GUCs are set:
+                apply_pg_rls_context(app_sess, organization_id=org_a_id, user_id=reviewer_id)
+                apply_pg_identity_context(app_sess, session_token_hash=candidate_hash)
+                vis_sess = int(
+                    app_sess.execute(text("SELECT count(*) FROM auth_sessions")).scalar() or 0
+                )
+                vis_ident = int(
+                    app_sess.execute(text("SELECT count(*) FROM external_identities")).scalar() or 0
+                )
+                app_sess.rollback()
+                # C. SECURITY DEFINER audit append rejection with valid sequence_number (SQLSTATE P0001):
+                definer_res = _probe_definer_audit_append(
+                    ctx_org=org_a_id,
+                    ctx_user=reviewer_id,
+                    ctx_sess_hash=candidate_hash,
+                    target_org=org_a_id,
+                    actor_user=reviewer_id,
+                    expected_message_substring=expected_definer_msg,
+                )
+                blocked = (
+                    resolved is None
+                    and org_guc_after_lookup == ""
+                    and cases_via_auth == 0
+                    and vis_sess == 0
+                    and vis_ident == 0
+                    and bool(definer_res["blocked"])
+                    and definer_res["sqlstate"] == "P0001"
+                )
+                return {
+                    "status": "passed" if blocked else "failed",
+                    "backend": "postgresql",
+                    "current_user": pg_current_user,
+                    "query_or_function": (
+                        "IdentityAndSessionRepository.get_session_with_identity + "
+                        "SELECT count(*) FROM document_cases/auth_sessions/external_identities + "
+                        "public.jyxia_append_audit_event"
+                    ),
+                    "rows_returned": {
+                        "get_session_with_identity": 0 if resolved is None else 1,
+                        "document_cases_without_manual_guc": cases_via_auth,
+                        "auth_sessions": vis_sess,
+                        "external_identities": vis_ident,
+                    },
+                    "org_guc_remained_empty": org_guc_after_lookup == "",
+                    "sqlstate": definer_res["sqlstate"],
+                    "expected_message": expected_definer_msg,
+                    "actual_message": definer_res["actual_message"],
+                    "evidence": (
+                        f"{scenario_label}: get_session_with_identity returned None, "
+                        f"app.current_organization_id remained empty, document_cases/auth_sessions/"
+                        f"external_identities returned 0 rows, and public.jyxia_append_audit_event "
+                        f"rejected with SQLSTATE {definer_res['sqlstate']} ({definer_res['actual_message']})."
+                    ),
+                }
+
+            scenarios_map: dict[str, dict[str, Any]] = {}
+
+            # 1. Valid session with correct context -> Access permitted (including valid audit append in rolled-back tx)
+            valid_params = _build_valid_audit_append_params(
+                app_sess,
+                target_org=org_a_id,
+                actor_user=seed_actor_id,
+            )
+            clear_pg_rls_context(app_sess)
+            valid_resolved = IdentityAndSessionRepository.get_session_with_identity(
+                app_sess, session_token_hash=valid_seed_hash
+            )
+            valid_org_guc = str(
+                app_sess.execute(
+                    text("SELECT COALESCE(current_setting('app.current_organization_id', true), '')")
+                ).scalar()
+                or ""
+            )
+            valid_vis_sess = int(
                 app_sess.execute(text("SELECT count(*) FROM auth_sessions")).scalar() or 0
             )
-            vis_cases = int(
+            valid_vis_ident = int(
+                app_sess.execute(text("SELECT count(*) FROM external_identities")).scalar() or 0
+            )
+            valid_vis_cases_a = int(
                 app_sess.execute(
                     text("SELECT count(*) FROM document_cases WHERE organization_id = :oid"),
                     {"oid": org_a_id},
                 ).scalar()
                 or 0
             )
-            revoked_session_rls_blocked = vis_sess == 0 and vis_cases == 0
+            app_sess.execute(
+                text(
+                    "SELECT public.jyxia_append_audit_event("
+                    ":p_id, :p_organization_id, :p_schema_version, :p_sequence_number, "
+                    ":p_actor_user_id, :p_event_type, :p_target_entity_type, "
+                    ":p_target_entity_id, :p_payload_json, :p_prev_event_hash, "
+                    ":p_event_hash, :p_created_at)"
+                ),
+                valid_params,
+            )
+            app_sess.rollback()
+            valid_ok = (
+                valid_resolved is not None
+                and valid_org_guc == org_a_id
+                and valid_vis_sess == 1
+                and valid_vis_ident == 1
+                and valid_vis_cases_a >= 3
+            )
+            scenarios_map["valid_session_correct_context"] = {
+                "status": "passed" if valid_ok else "failed",
+                "backend": "postgresql",
+                "current_user": pg_current_user,
+                "query_or_function": (
+                    "IdentityAndSessionRepository.get_session_with_identity + "
+                    "SELECT count(*) FROM auth_sessions/external_identities/document_cases + "
+                    "public.jyxia_append_audit_event (rolled back)"
+                ),
+                "rows_returned": {
+                    "auth_sessions": valid_vis_sess,
+                    "external_identities": valid_vis_ident,
+                    "document_cases": valid_vis_cases_a,
+                },
+                "sqlstate": None,
+                "expected_message": None,
+                "evidence": (
+                    "Active unrevoked session resolved via RLS, bound app.current_organization_id, "
+                    f"returned 1 auth_session, 1 external_identity, {valid_vis_cases_a} document_cases, "
+                    f"and succeeded on public.jyxia_append_audit_event with sequence_number={valid_params['p_sequence_number']}."
+                ),
+            }
+
+            # 2. Session revoked by explicit logout -> Access blocked
+            scenarios_map["revoked_by_logout"] = _verify_blocked_session_hash(
+                logout_hash,
+                scenario_label="explicit_logout revoked session",
+                expected_definer_msg="Audit append rejected: authenticated session has been revoked",
+            )
+
+            # 3. Session revoked by organization switch rotation -> Access blocked
+            scenarios_map["revoked_by_rotation"] = _verify_blocked_session_hash(
+                rotated_hash,
+                scenario_label="rotated_on_organization_select revoked session",
+                expected_definer_msg="Audit append rejected: authenticated session has been revoked",
+            )
+
+            # 4. Non-existent session (64-char hex not in DB) -> Access blocked
+            scenarios_map["nonexistent_session"] = _verify_blocked_session_hash(
+                "0" * 64,
+                scenario_label="non-existent 64-char hex session",
+                expected_definer_msg="Audit append rejected: session_token_hash does not match any authenticated session",
+            )
+
+            # 5. Invalid session hash format -> Access blocked
+            scenarios_map["invalid_hash"] = _verify_blocked_session_hash(
+                "invalid_non_hex_session_token_hash",
+                scenario_label="malformed non-hex64 session hash",
+                expected_definer_msg="Audit append rejected: runtime role requires valid authenticated session_token_hash proof",
+            )
+
+            # 6. Unauthorized organization (org_unassoc_id) -> Access blocked
+            clear_pg_rls_context(app_sess)
+            unassoc_membership = IdentityAndSessionRepository.get_active_membership_for_org(
+                app_sess, user_id=reviewer_id, organization_id=org_unassoc_id
+            )
+            app_sess.rollback()
+            unassoc_expected_msg = "Audit append rejected: session active_organization_id"
+            unassoc_definer_res = _probe_definer_audit_append(
+                ctx_org=org_unassoc_id,
+                ctx_user=seed_actor_id,
+                ctx_sess_hash=valid_seed_hash,
+                target_org=org_unassoc_id,
+                actor_user=seed_actor_id,
+                expected_message_substring=unassoc_expected_msg,
+            )
+            unassoc_ok = (
+                unassoc_membership is None
+                and bool(unassoc_definer_res["blocked"])
+                and unassoc_definer_res["sqlstate"] == "P0001"
+                and "does not match target organization" in unassoc_definer_res["actual_message"]
+            )
+            scenarios_map["unauthorized_organization"] = {
+                "status": "passed" if unassoc_ok else "failed",
+                "backend": "postgresql",
+                "current_user": pg_current_user,
+                "query_or_function": (
+                    "IdentityAndSessionRepository.get_active_membership_for_org + "
+                    "public.jyxia_append_audit_event"
+                ),
+                "rows_returned": {
+                    "organization_memberships": 0 if unassoc_membership is None else 1,
+                },
+                "sqlstate": unassoc_definer_res["sqlstate"],
+                "expected_message": unassoc_expected_msg,
+                "actual_message": unassoc_definer_res["actual_message"],
+                "evidence": (
+                    "Unassociated organization returned 0 memberships under RLS and "
+                    f"public.jyxia_append_audit_event rejected with SQLSTATE {unassoc_definer_res['sqlstate']} "
+                    f"({unassoc_definer_res['actual_message']})."
+                ),
+            }
+
+            # 7. Forged tenant context (Sub-scenarios 7A, 7B, 7C, 7D)
+            # 7A. Without session and without org GUC -> session gate leaves GUC empty, document_cases returns 0 rows
+            clear_pg_rls_context(app_sess)
+            resolved_7a = IdentityAndSessionRepository.get_session_with_identity(
+                app_sess, session_token_hash=logout_hash
+            )
+            org_guc_7a = str(
+                app_sess.execute(
+                    text("SELECT COALESCE(current_setting('app.current_organization_id', true), '')")
+                ).scalar()
+                or ""
+            )
+            cases_7a = int(
+                app_sess.execute(text("SELECT count(*) FROM document_cases")).scalar() or 0
+            )
+            app_sess.rollback()
+            session_gate_without_guc_blocked = (
+                "passed"
+                if (resolved_7a is None and org_guc_7a == "" and cases_7a == 0)
+                else "failed"
+            )
+
+            # 7B. Without session, but with app.current_organization_id manually set on a direct jyxia_app connection:
+            #     auth_sessions and external_identities remain 0 rows, while p_document_cases_tenant_isolation
+            #     returns same-tenant document_cases (documented architectural boundary, never classified as passed).
+            clear_pg_rls_context(app_sess)
+            apply_pg_rls_context(app_sess, organization_id=org_a_id, user_id=reviewer_id)
+            forged_vis_sess = int(
+                app_sess.execute(text("SELECT count(*) FROM auth_sessions")).scalar() or 0
+            )
+            forged_vis_ident = int(
+                app_sess.execute(text("SELECT count(*) FROM external_identities")).scalar() or 0
+            )
+            same_tenant_cases_7b = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM document_cases WHERE organization_id = :oid"),
+                    {"oid": org_a_id},
+                ).scalar()
+                or 0
+            )
+            app_sess.rollback()
+            if forged_vis_sess == 0 and forged_vis_ident == 0 and same_tenant_cases_7b > 0:
+                same_tenant_read_with_forged_guc = "documented_limitation"
+            else:
+                same_tenant_read_with_forged_guc = "failed"
+
+            # 7C. Cross-tenant INSERT into Org B while context is Org A -> blocked by WITH CHECK (SQLSTATE 42501)
+            clear_pg_rls_context(app_sess)
+            apply_pg_rls_context(app_sess, organization_id=org_a_id, user_id=reviewer_id)
+            insert_probe: dict[str, Any] = {
+                "blocked": False,
+                "sqlstate": None,
+                "expected_message": "new row violates row-level security policy",
+                "actual_message": "INSERT unexpectedly succeeded",
+            }
+            try:
+                app_sess.execute(
+                    text(
+                        "INSERT INTO document_cases "
+                        "(id, organization_id, case_code, readiness_state, administrative_only, "
+                        "clinical_approval, created_at, updated_at) "
+                        "VALUES ('forged-rls-case', :org_b, 'FORGED-B', 'pendente', TRUE, FALSE, now(), now())"
+                    ),
+                    {"org_b": org_b_id},
+                )
+                app_sess.rollback()
+            except BaseException as exc:
+                app_sess.rollback()
+                insert_probe = _validate_pg_rls_with_check_exception(exc)
+
+            cross_tenant_write_blocked = (
+                "passed"
+                if (insert_probe["blocked"] and insert_probe["sqlstate"] == "42501")
+                else "failed"
+            )
+
+            # 7D. Audit append in unauthorized/mismatched tenant (Org B with session bound to Org A) -> P0001
+            forged_expected_msg = "Audit append rejected: session active_organization_id"
+            forged_definer_res = _probe_definer_audit_append(
+                ctx_org=org_b_id,
+                ctx_user=seed_actor_id,
+                ctx_sess_hash=valid_seed_hash,
+                target_org=org_b_id,
+                actor_user=seed_actor_id,
+                expected_message_substring=forged_expected_msg,
+            )
+            unauthorized_audit_append_blocked = (
+                "passed"
+                if (
+                    forged_definer_res["blocked"]
+                    and forged_definer_res["sqlstate"] == "P0001"
+                    and "does not match target organization" in forged_definer_res["actual_message"]
+                )
+                else "failed"
+            )
+
+            forged_controls = {
+                "session_gate_without_guc_blocked": session_gate_without_guc_blocked,
+                "same_tenant_read_with_forged_guc": same_tenant_read_with_forged_guc,
+                "cross_tenant_write_blocked": cross_tenant_write_blocked,
+                "unauthorized_audit_append_blocked": unauthorized_audit_append_blocked,
+            }
+            scenario_7_ok = (
+                session_gate_without_guc_blocked == "passed"
+                and same_tenant_read_with_forged_guc == "documented_limitation"
+                and cross_tenant_write_blocked == "passed"
+                and unauthorized_audit_append_blocked == "passed"
+            )
+            scenarios_map["forged_tenant_context"] = {
+                "status": "passed_with_documented_limitation" if scenario_7_ok else "failed",
+                "backend": "postgresql",
+                "current_user": pg_current_user,
+                "query_or_function": (
+                    "7A: get_session_with_identity + SELECT document_cases without GUC; "
+                    "7B: SELECT auth_sessions/external_identities/document_cases with manual org GUC; "
+                    "7C: cross-tenant INSERT INTO document_cases; "
+                    "7D: cross-tenant public.jyxia_append_audit_event"
+                ),
+                "rows_returned": {
+                    "7a_document_cases_without_guc": cases_7a,
+                    "7b_auth_sessions_with_manual_guc": forged_vis_sess,
+                    "7b_external_identities_with_manual_guc": forged_vis_ident,
+                    "7b_same_tenant_document_cases_with_manual_guc": same_tenant_cases_7b,
+                },
+                "sqlstate": {
+                    "7c_cross_tenant_insert": insert_probe["sqlstate"],
+                    "7d_cross_tenant_audit_append": forged_definer_res["sqlstate"],
+                },
+                "expected_message": {
+                    "7c_cross_tenant_insert": insert_probe["expected_message"],
+                    "7d_cross_tenant_audit_append": forged_definer_res["expected_message"],
+                },
+                "actual_message": {
+                    "7c_cross_tenant_insert": insert_probe["actual_message"],
+                    "7d_cross_tenant_audit_append": forged_definer_res["actual_message"],
+                },
+                "controls": forged_controls,
+                "evidence": (
+                    f"7A blocked read (0 rows) when session lookup failed and GUC remained empty; "
+                    f"7B observed documented architectural limitation where manual app.current_organization_id "
+                    f"GUC on a direct jyxia_app connection returned {same_tenant_cases_7b} same-tenant "
+                    f"document_cases rows while auth_sessions and external_identities returned 0 rows; "
+                    f"7C blocked cross-tenant INSERT with SQLSTATE {insert_probe['sqlstate']}; "
+                    f"7D blocked cross-tenant audit append with SQLSTATE {forged_definer_res['sqlstate']}."
+                ),
+            }
+
+            all_passed = (
+                scenarios_map["valid_session_correct_context"]["status"] == "passed"
+                and scenarios_map["revoked_by_logout"]["status"] == "passed"
+                and scenarios_map["revoked_by_rotation"]["status"] == "passed"
+                and scenarios_map["nonexistent_session"]["status"] == "passed"
+                and scenarios_map["invalid_hash"]["status"] == "passed"
+                and scenarios_map["unauthorized_organization"]["status"] == "passed"
+                and scenarios_map["forged_tenant_context"]["status"]
+                == "passed_with_documented_limitation"
+            )
+            revoked_session_rls_blocked = all_passed
+            rls_proof_matrix = {
+                "status": "passed_with_documented_limitation" if all_passed else "failed",
+                "backend": "postgresql",
+                "current_user": pg_current_user,
+                "force_rls_validated": True,
+                "scenarios": scenarios_map,
+                "forged_tenant_controls": forged_controls,
+            }
         finally:
             app_sess.rollback()
             app_sess.close()
 
     return {
+        "db_mode": "postgresql" if app_engine.dialect.name == "postgresql" else "sqlite_file",
         "auth_mode": report_meta.get("auth_mode"),
         "oidc_consumed_states_count": len(consumed_oidc_states),
         "oidc_consumed_states": consumed_oidc_states,
@@ -2527,6 +3619,7 @@ def _collect_database_audit_verification(
         "reviewer_logout_revoked_sessions_count": len(logout_revoked_sessions),
         "reviewer_sessions": sessions_list,
         "revoked_session_rls_blocked": revoked_session_rls_blocked,
+        "rls_proof_matrix": rls_proof_matrix,
         "security_audit_chain_valid": chain_check.valid,
         "security_audit_event_count": chain_check.event_count,
         "security_event_types_seen": event_types_seen,
@@ -2547,11 +3640,19 @@ def _collect_database_audit_verification(
 def _assert_database_audit_verification(
     audit_ver: dict[str, Any],
     *,
+    require_postgres: bool = False,
     require_keycloak: bool,
     org_a_id: str,
     org_b_id: str,
+    db_mode: str | None = None,
 ) -> None:
-    """Enforce all Section 6 database audit and persistence assertions."""
+    """Enforce all Section 6 database audit, persistence, and dialect-aware RLS matrix assertions."""
+    effective_db_mode = db_mode or str(audit_ver.get("db_mode") or "")
+    if require_postgres and effective_db_mode != "postgresql":
+        raise RuntimeError(
+            f"JYXIA_E2E_REQUIRE_POSTGRES=1: expected db_mode='postgresql', got '{effective_db_mode}'."
+        )
+
     auth_mode = audit_ver.get("auth_mode")
     if require_keycloak and auth_mode != "keycloak_oidc_mfa":
         raise RuntimeError(
@@ -2565,7 +3666,7 @@ def _assert_database_audit_verification(
                 f"Expected consumed oidc_auth_states row with consumed_at filled: {audit_ver}"
             )
 
-    # 2. auth_sessions
+    # 2. auth_sessions & dialect-aware RLS proof matrix
     sessions = audit_ver.get("reviewer_sessions") or []
     if len(sessions) < 3:
         raise RuntimeError(
@@ -2583,10 +3684,83 @@ def _assert_database_audit_verification(
         raise RuntimeError(
             f"Expected explicit_logout revoked session after #btn-logout, got: {sessions}"
         )
-    if audit_ver.get("revoked_session_rls_blocked") is not True:
-        raise RuntimeError(
-            "Revoked session token was not blocked by PostgreSQL FORCE ROW LEVEL SECURITY!"
-        )
+
+    matrix = audit_ver.get("rls_proof_matrix")
+    if not isinstance(matrix, dict) or not matrix:
+        raise RuntimeError("Missing or empty rls_proof_matrix in database audit verification.")
+
+    if effective_db_mode == "postgresql" or require_postgres:
+        if audit_ver.get("revoked_session_rls_blocked") is not True:
+            raise RuntimeError(
+                f"Revoked session token was not blocked by PostgreSQL FORCE ROW LEVEL SECURITY! "
+                f"Matrix: {json.dumps(matrix, ensure_ascii=False)}"
+            )
+        if (
+            matrix.get("status") != "passed_with_documented_limitation"
+            or matrix.get("backend") != "postgresql"
+            or matrix.get("current_user") != "jyxia_app"
+            or matrix.get("force_rls_validated") is not True
+        ):
+            raise RuntimeError(
+                f"Invalid PostgreSQL RLS proof matrix header: {json.dumps(matrix, ensure_ascii=False)}"
+            )
+        scenarios = matrix.get("scenarios")
+        if not isinstance(scenarios, dict):
+            raise RuntimeError("PostgreSQL RLS proof matrix is missing 'scenarios' dictionary.")
+        for req_name in _REQUIRED_RLS_SCENARIO_NAMES:
+            if req_name not in scenarios or not isinstance(scenarios[req_name], dict):
+                raise RuntimeError(
+                    f"Missing required PostgreSQL RLS scenario '{req_name}' in matrix."
+                )
+            sc = scenarios[req_name]
+            expected_st = (
+                "passed_with_documented_limitation"
+                if req_name == "forged_tenant_context"
+                else "passed"
+            )
+            if sc.get("status") != expected_st:
+                raise RuntimeError(
+                    f"PostgreSQL RLS scenario '{req_name}' did not pass "
+                    f"(expected '{expected_st}', got '{sc.get('status')}'): {json.dumps(sc, ensure_ascii=False)}"
+                )
+            if sc.get("backend") != "postgresql" or sc.get("current_user") != "jyxia_app":
+                raise RuntimeError(
+                    f"Scenario '{req_name}' has invalid backend/current_user: {json.dumps(sc, ensure_ascii=False)}"
+                )
+        controls = matrix.get("forged_tenant_controls")
+        if not isinstance(controls, dict):
+            raise RuntimeError("PostgreSQL RLS proof matrix missing 'forged_tenant_controls'.")
+        expected_controls = {
+            "session_gate_without_guc_blocked": "passed",
+            "same_tenant_read_with_forged_guc": "documented_limitation",
+            "cross_tenant_write_blocked": "passed",
+            "unauthorized_audit_append_blocked": "passed",
+        }
+        if controls != expected_controls:
+            raise RuntimeError(
+                f"Invalid forged_tenant_controls classification (expected {expected_controls}, got {controls})."
+            )
+    else:
+        if audit_ver.get("revoked_session_rls_blocked") is not None:
+            raise RuntimeError(
+                f"SQLite mode must never claim PostgreSQL RLS approval "
+                f"(expected revoked_session_rls_blocked=None, got {audit_ver.get('revoked_session_rls_blocked')!r})."
+            )
+        if (
+            matrix.get("status") != "not_applicable_sqlite"
+            or matrix.get("backend") != "sqlite"
+            or matrix.get("force_rls_validated") is not False
+        ):
+            raise RuntimeError(
+                f"Expected status='not_applicable_sqlite' in SQLite mode, got: {json.dumps(matrix, ensure_ascii=False)}"
+            )
+        scenarios = matrix.get("scenarios") or {}
+        for req_name in _REQUIRED_RLS_SCENARIO_NAMES:
+            st = (scenarios.get(req_name) or {}).get("status")
+            if st != "not_applicable_sqlite":
+                raise RuntimeError(
+                    f"SQLite mode must mark scenario '{req_name}' as 'not_applicable_sqlite', got '{st}'."
+                )
     for s in sessions:
         if s.get("acr") != "urn:jyxia:loa:mfa":
             raise RuntimeError(f"Session has unexpected MFA acr: {s}")
@@ -2840,11 +4014,14 @@ def _verify_post_e2e_report(
     if not allow_unreviewed_cases:
         _assert_database_audit_verification(
             audit_ver,
+            require_postgres=require_postgres,
             require_keycloak=require_keycloak,
             org_a_id=str(report["organization_id"]),
             org_b_id=str(report["secondary_organization_id"]),
+            db_mode=db_mode,
         )
 
+    matrix_summary = audit_ver.get("rls_proof_matrix") or {}
     print(
         json.dumps(
             {
@@ -2877,6 +4054,8 @@ def _verify_post_e2e_report(
                         "reviewer_logout_revoked_sessions_count"
                     ),
                     "revoked_session_rls_blocked": audit_ver.get("revoked_session_rls_blocked"),
+                    "rls_proof_matrix_status": matrix_summary.get("status"),
+                    "forged_tenant_controls": matrix_summary.get("forged_tenant_controls"),
                     "security_audit_chain_valid": audit_ver.get("security_audit_chain_valid"),
                     "security_event_types_seen": audit_ver.get("security_event_types_seen"),
                     "ui_created_case": audit_ver.get("ui_created_case"),
