@@ -124,7 +124,7 @@ def test_aud003_pdf_subprocess_isolation_roundtrip_timeout_crash_and_clean_env(
     assert exc_crash.value.error_code == "PDF_EXTRACTION_SUBPROCESS_FAILED"
 
     # Child environment strips all JYXIA secrets and DB URLs
-    monkeypatch.setenv("JYXIA_DATABASE_URL", "postgresql+psycopg://u:TOPSECRET@db/jyxia")
+    monkeypatch.setenv("JYXIA_DATABASE_URL", "postgresql+psycopg://u:TOPSECRET@postgres/jyxia")
     monkeypatch.setenv("JYXIA_SESSION_SECRET", "TOPSECRET_SESSION_KEY")
     monkeypatch.setenv("JYXIA_OIDC_CLIENT_SECRET", "TOPSECRET_OIDC_KEY")
     child_env = _build_minimal_child_env()

@@ -22,7 +22,7 @@ def test_aud024_load_worker_settings_boots_in_staging_and_production_without_api
         ws = load_worker_settings(
             {
                 "JYXIA_ENV": env_name,
-                "JYXIA_WORKER_DATABASE_URL": "postgresql+psycopg://jyxia_worker:StrongWkrSecret987654!@db.internal:5432/jyxia",
+                "JYXIA_WORKER_DATABASE_URL": "postgresql+psycopg://jyxia_worker:StrongWkrSecret987654!@postgres:5432/jyxia",
                 "JYXIA_ALLOW_LOCAL_SYNTHETIC_STORAGE": "false",
                 "JYXIA_WORKER_HEARTBEAT_PATH": "/tmp/jyxia_worker.heartbeat",
             }
@@ -47,7 +47,7 @@ def test_aud024_load_worker_settings_boots_in_staging_and_production_without_api
         load_worker_settings(
             {
                 "JYXIA_ENV": "production",
-                "JYXIA_WORKER_DATABASE_URL": "postgresql+psycopg://jyxia_worker:StrongWkrSecret987654!@db.internal:5432/jyxia",
+                "JYXIA_WORKER_DATABASE_URL": "postgresql+psycopg://jyxia_worker:StrongWkrSecret987654!@postgres:5432/jyxia",
                 "JYXIA_ALLOW_LOCAL_SYNTHETIC_STORAGE": "true",
             }
         )
@@ -56,7 +56,7 @@ def test_aud024_load_worker_settings_boots_in_staging_and_production_without_api
         load_worker_settings(
             {
                 "JYXIA_ENV": "production",
-                "JYXIA_WORKER_DATABASE_URL": "postgresql+psycopg://postgres:StrongWkrSecret987654!@db.internal:5432/jyxia",
+                "JYXIA_WORKER_DATABASE_URL": "postgresql+psycopg://postgres:StrongWkrSecret987654!@postgres:5432/jyxia",
                 "JYXIA_ALLOW_LOCAL_SYNTHETIC_STORAGE": "false",
             }
         )
