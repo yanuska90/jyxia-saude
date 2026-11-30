@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,12 +8,20 @@ import { fileURLToPath } from 'node:url';
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const MSEDGE_CANDIDATES = [
   process.env.JYXIA_BROWSER_BIN,
+  process.env.CHROME_PATH,
   String.raw`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
   String.raw`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
   String.raw`C:\Program Files\Google\Chrome\Application\chrome.exe`,
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
   '/usr/bin/chromium',
   '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
+  'google-chrome',
+  'google-chrome-stable',
+  'chrome',
+  'chromium',
+  'chromium-browser',
+  'msedge',
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
 ].filter(Boolean);
 
@@ -30,6 +38,19 @@ function parseArgs(argv) {
 
 async function findBrowser() {
   for (const candidate of MSEDGE_CANDIDATES) {
+    if (!candidate.includes(path.sep) && !candidate.includes('/')) {
+      try {
+        const lookupCmd = process.platform === 'win32' ? 'where' : 'which';
+        const resolved = execFileSync(lookupCmd, [candidate], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        })
+          .split(/\r?\n/)[0]
+          .trim();
+        if (resolved) return resolved;
+      } catch {}
+      continue;
+    }
     try {
       await fs.access(candidate);
       return candidate;
@@ -38,9 +59,10 @@ async function findBrowser() {
   throw new Error('Nenhum navegador Chromium/Edge encontrado. Defina JYXIA_BROWSER_BIN.');
 }
 
-async function waitForHttp(url, timeoutMs = 10000) {
+async function waitForHttp(url, timeoutMs = 15000, abortCheck = null) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (abortCheck) abortCheck();
     try {
       const r = await fetch(url);
       if (r.ok) return r;
@@ -188,16 +210,42 @@ async function main() {
 
     browser = spawn(browserBin, [
       '--headless=new',
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
       '--disable-gpu',
       '--no-first-run',
       '--no-default-browser-check',
       `--remote-debugging-port=${opts.cdpPort}`,
       `--user-data-dir=${userDataDir}`,
       'about:blank',
-    ], { stdio: 'ignore' });
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
 
-    await waitForHttp(`http://127.0.0.1:${opts.cdpPort}/json/version`);
-    const targets = await (await fetch(`http://127.0.0.1:${opts.cdpPort}/json/list`)).json();
+    let browserStderr = '';
+    browser.stderr?.on('data', chunk => {
+      if (browserStderr.length < 8192) browserStderr += chunk.toString();
+    });
+    let browserExited = null;
+    browser.once('exit', (code, signal) => {
+      browserExited = { code, signal };
+    });
+
+    const checkBrowserAlive = () => {
+      if (browserExited) {
+        throw new Error(
+          `Navegador (${browserBin}) encerrou antes de abrir CDP (code=${browserExited.code}, signal=${browserExited.signal}).\nStderr:\n${browserStderr}`
+        );
+      }
+    };
+
+    let targets;
+    try {
+      await waitForHttp(`http://127.0.0.1:${opts.cdpPort}/json/version`, 20000, checkBrowserAlive);
+      const targetsResp = await waitForHttp(`http://127.0.0.1:${opts.cdpPort}/json/list`, 15000, checkBrowserAlive);
+      targets = await targetsResp.json();
+    } catch (err) {
+      throw new Error(`${err.message}\nBrowser (${browserBin}) stderr:\n${browserStderr}`);
+    }
     const pageTarget = targets.find(t => t.type === 'page') || targets[0];
     cdp = new CDP(pageTarget.webSocketDebuggerUrl);
     await cdp.connect();
