@@ -35,7 +35,8 @@
 - Store distribuído externo (ex.: Redis) para rate limiting em implantações multi-réplica;
 - Validação externa de assinatura digital ICP-Brasil / registro profissional CRM;
 - Gestão administrativa segura (UI/API) de organizações, convites, vinculação e rotação operacional de segredos;
-- Cobertura adicional de SAST/DAST contínuo em pipeline e definição de licença formal (`LICENSE`) pelos titulares do repositório.
+- Cobertura adicional de SAST/DAST contínuo em pipeline e definição de licença formal (`LICENSE`) pelos titulares do repositório;
+- Endurecimento pré-produção de menor privilégio nas funções SECURITY DEFINER: migração da propriedade das tabelas e das 30 funções da conta administrativa de migração (POSTGRES_USER, superusuária em dev/CI) para uma role dedicada NOLOGIN NOSUPERUSER NOBYPASSRLS, além da inclusão explícita de pg_temp ao final do search_path (pg_catalog, public, pg_temp).
 
 ### D) Segurança dependente de infraestrutura externa e governança jurídica
 - Object storage privado cifrado com KMS e repositório de auditoria externo WORM resistente inclusive a administradores locais;
