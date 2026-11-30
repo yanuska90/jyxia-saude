@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
@@ -14,6 +17,7 @@ from app.core.constants import (
     OrganizationRole,
     SecurityAuditOutcome,
 )
+from app.core.logging import LOGGER_NAME, build_safe_log_extra
 from app.core.oidc import (
     OidcAuthenticationError,
     OidcNotConfiguredError,
@@ -69,6 +73,13 @@ class AuthorizedMembershipContext:
     organization: Organization
 
 
+logger = logging.getLogger(LOGGER_NAME)
+_OIDC_PURGE_LOCK = threading.Lock()
+_OIDC_LAST_PURGE_AT: float = 0.0
+_OIDC_PURGE_INTERVAL_SECONDS = 300.0
+_OIDC_EXPIRED_RETENTION_SECONDS = 3600
+
+
 @dataclass(frozen=True, slots=True)
 class OrganizationSelectionResult:
     organization: Organization
@@ -77,6 +88,7 @@ class OrganizationSelectionResult:
     session_token: str
     csrf_token: str
     session_id: str
+    absolute_expires_at: datetime
 
 
 def _extract_strict_origin(
@@ -266,6 +278,25 @@ def start_oidc_login(
 
     session = session_factory()
     try:
+        global _OIDC_LAST_PURGE_AT
+        mono_now = time.monotonic()
+        should_purge = False
+        with _OIDC_PURGE_LOCK:
+            if (mono_now - _OIDC_LAST_PURGE_AT) >= _OIDC_PURGE_INTERVAL_SECONDS:
+                _OIDC_LAST_PURGE_AT = mono_now
+                should_purge = True
+        if should_purge:
+            try:
+                IdentityAndSessionRepository.purge_expired_oidc_auth_states(
+                    session,
+                    cutoff=now - timedelta(seconds=_OIDC_EXPIRED_RETENTION_SECONDS),
+                )
+            except Exception as purge_exc:
+                logger.warning(
+                    "Opportunistic purge of expired OIDC states skipped.",
+                    extra=build_safe_log_extra(error_type=type(purge_exc).__name__),
+                )
+
         IdentityAndSessionRepository.create_oidc_auth_state(
             session,
             state_hash=state_hash,
@@ -314,36 +345,25 @@ def _record_failed_callback(
     state_exists_in_db: bool = False,
     correlation_id: str | None = None,
 ) -> None:
+    # JYXIA-AUD-005: Never allocate synthetic oidc_auth_states rows or acquire the global
+    # security_auth_events advisory lock for unauthenticated/malformed callbacks lacking
+    # an existing DB OIDC transaction state. Emit a sanitized structured security log instead.
+    if not state_exists_in_db or not oidc_state_hash:
+        logger.warning(
+            "Rejected unauthenticated OIDC callback without valid transaction state.",
+            extra=build_safe_log_extra(
+                event_type=event_type,
+                outcome=outcome.value,
+                reason_code=reason_code,
+                correlation_id=correlation_id,
+            ),
+        )
+        return
+
     effective_issuer = issuer or "https://oidc.unverified.invalid"
     now = utc_now().astimezone(timezone.utc)
     session = session_factory()
     try:
-        bound_state_hash = oidc_state_hash
-        if not state_exists_in_db or not bound_state_hash:
-            ephemeral_token = generate_opaque_token(32)
-            bound_state_hash = hmac_token_digest(
-                ephemeral_token,
-                secret="jyxia-callback-failure-audit-state-context",
-                context="oidc_state",
-            )
-            nonce_hash = hmac_token_digest(
-                ephemeral_token,
-                secret="jyxia-callback-failure-audit-nonce-context",
-                context="oidc_nonce",
-            )
-            IdentityAndSessionRepository.create_oidc_auth_state(
-                session,
-                state_hash=bound_state_hash,
-                nonce_hash=nonce_hash,
-                code_verifier_ciphertext="callback_failure_ephemeral_audit_state",
-                issuer=effective_issuer,
-                redirect_uri="https://callback.audit.invalid/api/v1/auth/callback",
-                next_path=None,
-                expires_at=now + timedelta(seconds=60),
-            )
-            IdentityAndSessionRepository.consume_oidc_auth_state_atomic(
-                session, state_hash=bound_state_hash, now=now
-            )
         SecurityAuditRepository.append_event(
             session,
             event_type=event_type,
@@ -353,12 +373,12 @@ def _record_failed_callback(
             user_id=user_id,
             issuer=effective_issuer,
             subject=subject,
-            oidc_state_hash=bound_state_hash,
+            oidc_state_hash=oidc_state_hash,
             correlation_id=correlation_id,
             created_at=now,
         )
         IdentityAndSessionRepository.finalize_oidc_auth_state(
-            session, state_hash=bound_state_hash, now=now
+            session, state_hash=oidc_state_hash, now=now
         )
         session.commit()
     except Exception:
@@ -779,7 +799,11 @@ def authenticate_session_cookie(
 
     new_idle = min(abs_exp, now + timedelta(seconds=settings.session_idle_timeout_seconds))
     IdentityAndSessionRepository.touch_auth_session(
-        session, session_id=auth_session.id, now=now, new_idle_expires_at=new_idle
+        session,
+        session_id=auth_session.id,
+        now=now,
+        new_idle_expires_at=new_idle,
+        session_token_hash=token_hash,
     )
     session.commit()
 
@@ -825,7 +849,10 @@ def select_active_organization(
     now = utc_now().astimezone(timezone.utc)
     apply_pg_identity_context(session, session_token_hash=principal.session_token_hash)
     found = IdentityAndSessionRepository.get_active_membership_for_org(
-        session, user_id=principal.user_id, organization_id=organization_id
+        session,
+        user_id=principal.user_id,
+        organization_id=organization_id,
+        session_token_hash=principal.session_token_hash,
     )
     if found is None:
         SecurityAuditRepository.append_event(
@@ -869,38 +896,35 @@ def select_active_organization(
         now + timedelta(seconds=resolved_settings.session_idle_timeout_seconds),
     )
 
-    rotated_session = IdentityAndSessionRepository.create_auth_session(
+    rotated_session = IdentityAndSessionRepository.rotate_auth_session(
         session,
+        old_session_id=principal.session_id,
         user_id=principal.user_id,
         external_identity_id=principal.external_identity_id,
-        active_organization_id=org.id,
-        session_token_hash=new_session_token_hash,
-        csrf_token_hash=new_csrf_token_hash,
+        target_organization_id=org.id,
+        old_session_token_hash=principal.session_token_hash or "",
+        new_session_token_hash=new_session_token_hash,
+        new_csrf_token_hash=new_csrf_token_hash,
         auth_method="oidc_pkce_mfa",
         acr=principal.acr or "urn:jyxia:loa:mfa",
         amr_json=list(principal.amr),
         mfa_verified_at=_as_utc(principal.mfa_verified_at),
         oidc_auth_time=_as_utc(principal.auth_time),
-        idle_expires_at=new_idle,
+        new_idle_expires_at=new_idle,
         absolute_expires_at=abs_exp,
         now=now,
-        prev_session_token_hash=principal.session_token_hash,
-    )
-
-    # Invalidate previous session and bind context strictly to the newly rotated session
-    IdentityAndSessionRepository.revoke_session(
-        session,
-        session_id=principal.session_id,
-        now=now,
-        reason="rotated_on_organization_select",
-        session_token_hash=principal.session_token_hash,
     )
     apply_pg_identity_context(
         session,
         session_token_hash=new_session_token_hash,
         prev_session_token_hash="",
     )
-    apply_pg_rls_context(session, organization_id=org.id, user_id=principal.user_id)
+    apply_pg_rls_context(
+        session,
+        organization_id=org.id,
+        user_id=principal.user_id,
+        session_token_hash=new_session_token_hash,
+    )
 
     SecurityAuditRepository.append_event(
         session,
@@ -946,6 +970,7 @@ def select_active_organization(
         session_token=new_raw_session_token,
         csrf_token=new_raw_csrf_token,
         session_id=rotated_session.id,
+        absolute_expires_at=abs_exp,
     )
 
 
@@ -1015,7 +1040,10 @@ def resolve_authorized_tenant_principal(
         )
 
     found = IdentityAndSessionRepository.get_active_membership_for_org(
-        session, user_id=principal.user_id, organization_id=organization_id
+        session,
+        user_id=principal.user_id,
+        organization_id=organization_id,
+        session_token_hash=principal.session_token_hash,
     )
     if found is None:
         SecurityAuditRepository.append_event(

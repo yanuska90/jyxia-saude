@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Cookie, Depends, Query, Response
@@ -9,11 +10,12 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.dependencies import (
+    enforce_auth_rate_limit,
+    get_auth_session_factory,
     get_correlation_id,
     get_current_session_principal,
     get_db_session,
     get_oidc_adapter,
-    get_session_factory,
     get_settings,
     require_csrf_protection,
 )
@@ -27,6 +29,7 @@ from app.core.constants import (
 )
 from app.core.oidc import OidcProviderAdapter
 from app.core.rbac import AuthenticatedSessionPrincipal, permissions_for_role
+from app.db.base import utc_now
 from app.repositories.identity import IdentityAndSessionRepository
 from app.schemas.auth import (
     LogoutResponse,
@@ -53,12 +56,13 @@ _NO_STORE_HEADERS = {
 
 
 def _effective_cookie_secure(settings: Settings) -> bool:
-    return bool(settings.session_cookie_secure or settings.env == "production")
+    return bool(settings.session_cookie_secure or settings.env in {"staging", "production"})
 
 
 @router.get("/auth/login")
 def auth_login(
-    session_factory: Annotated[sessionmaker[Session], Depends(get_session_factory)],
+    _rate_limit: Annotated[None, Depends(enforce_auth_rate_limit)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_auth_session_factory)],
     settings: Annotated[Settings, Depends(get_settings)],
     oidc_adapter: Annotated[OidcProviderAdapter, Depends(get_oidc_adapter)],
     correlation_id: Annotated[str, Depends(get_correlation_id)],
@@ -91,7 +95,8 @@ def auth_login(
 
 @router.get("/auth/callback")
 def auth_callback(
-    session_factory: Annotated[sessionmaker[Session], Depends(get_session_factory)],
+    _rate_limit: Annotated[None, Depends(enforce_auth_rate_limit)],
+    session_factory: Annotated[sessionmaker[Session], Depends(get_auth_session_factory)],
     settings: Annotated[Settings, Depends(get_settings)],
     oidc_adapter: Annotated[OidcProviderAdapter, Depends(get_oidc_adapter)],
     correlation_id: Annotated[str, Depends(get_correlation_id)],
@@ -117,7 +122,13 @@ def auth_callback(
         status_code=302,
         headers=_NO_STORE_HEADERS,
     )
-    response.delete_cookie(key=OIDC_TX_COOKIE_NAME, path="/api/v1/auth")
+    response.delete_cookie(
+        key=OIDC_TX_COOKIE_NAME,
+        path="/api/v1/auth",
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+    )
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=result.session_token,
@@ -143,6 +154,7 @@ def auth_callback(
 def auth_logout(
     response: Response,
     session: Annotated[Session, Depends(get_db_session)],
+    settings: Annotated[Settings, Depends(get_settings)],
     principal: Annotated[AuthenticatedSessionPrincipal, Depends(require_csrf_protection)],
     oidc_adapter: Annotated[OidcProviderAdapter, Depends(get_oidc_adapter)],
     correlation_id: Annotated[str, Depends(get_correlation_id)],
@@ -154,11 +166,30 @@ def auth_logout(
         oidc_adapter=oidc_adapter,
         correlation_id=correlation_id,
     )
+    secure = _effective_cookie_secure(settings)
     payload = LogoutResponse(logged_out=True, end_session_url=end_session_url)
     json_resp = JSONResponse(content=payload.model_dump(mode="json"), headers=_NO_STORE_HEADERS)
-    json_resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
-    json_resp.delete_cookie(key=CSRF_COOKIE_NAME, path="/")
-    json_resp.delete_cookie(key=OIDC_TX_COOKIE_NAME, path="/api/v1/auth")
+    json_resp.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+    )
+    json_resp.delete_cookie(
+        key=CSRF_COOKIE_NAME,
+        path="/",
+        httponly=False,
+        secure=secure,
+        samesite="lax",
+    )
+    json_resp.delete_cookie(
+        key=OIDC_TX_COOKIE_NAME,
+        path="/api/v1/auth",
+        httponly=True,
+        secure=secure,
+        samesite="lax",
+    )
     return json_resp
 
 
@@ -205,10 +236,18 @@ def auth_select_organization(
         correlation_id=correlation_id,
     )
     secure = _effective_cookie_secure(settings)
+    now_utc = utc_now().astimezone(timezone.utc)
+    remaining_max_age = max(
+        1,
+        min(
+            settings.session_absolute_timeout_seconds,
+            int((selection.absolute_expires_at - now_utc).total_seconds()),
+        ),
+    )
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=selection.session_token,
-        max_age=settings.session_absolute_timeout_seconds,
+        max_age=remaining_max_age,
         path="/",
         httponly=True,
         secure=secure,
@@ -217,7 +256,7 @@ def auth_select_organization(
     response.set_cookie(
         key=CSRF_COOKIE_NAME,
         value=selection.csrf_token,
-        max_age=settings.session_absolute_timeout_seconds,
+        max_age=remaining_max_age,
         path="/",
         httponly=False,
         secure=secure,
@@ -261,7 +300,9 @@ def get_my_organizations(
     for key, val in _NO_STORE_HEADERS.items():
         response.headers[key] = val
     rows = IdentityAndSessionRepository.list_user_active_memberships(
-        session, user_id=principal.user_id
+        session,
+        user_id=principal.user_id,
+        session_token_hash=principal.session_token_hash,
     )
     summaries: list[UserOrganizationMembershipSummary] = []
     for membership, org in rows:

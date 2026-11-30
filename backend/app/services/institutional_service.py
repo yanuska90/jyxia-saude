@@ -1616,18 +1616,20 @@ class InstitutionalService:
         items = CaseAndDocumentRepository.list_human_reviews_by_case(
             session, ctx, case_id=case.id
         )
-        docs_page = InstitutionalService.list_case_documents_with_versions(
-            session, ctx, case_id=case.id, limit=500, offset=0
+        active_version_ids = CaseAndDocumentRepository.list_active_case_version_ids(
+            session, ctx, case_id=case.id
         )
-        active_version_ids = [
-            ver.id
-            for doc, ver in docs_page.items
-            if doc.discarded_at is None and ver is not None and ver.is_current
-        ]
+        active_version_id_set = set(active_version_ids)
+        from app.core.constants import is_version_human_review_completed
+
+        actions_by_version: dict[str, set[str]] = {}
+        for rev, _, _, _, _ in items:
+            if rev.document_version_id in active_version_id_set:
+                actions_by_version.setdefault(rev.document_version_id, set()).add(rev.action_type)
         reviewed_version_ids = {
-            rev.document_version_id
-            for rev, _, _, _, _ in items
-            if rev.document_version_id in active_version_ids
+            vid
+            for vid, actions in actions_by_version.items()
+            if is_version_human_review_completed(actions)
         }
         human_review_completed = (
             bool(active_version_ids)
@@ -1704,7 +1706,8 @@ class InstitutionalService:
         scoped_idemp_key: str | None = None
         if idempotency_key is not None:
             raw_key = idempotency_key.strip()
-            scoped_idemp_key = f"compare:{case.id}:{raw_key}"[:128]
+            scoped_digest = hashlib.sha256(f"{case.id}\x00{raw_key}".encode("utf-8")).hexdigest()
+            scoped_idemp_key = f"compare:{scoped_digest}"
             existing = ProcessingQueueRepository.get_by_idempotency_key(
                 session, ctx, idempotency_key=scoped_idemp_key
             )

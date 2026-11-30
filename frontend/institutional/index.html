@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>JYXIA — Revisão Documental Institucional (Etapa 3.3.5)</title>
+  <title>JYXIA — Revisão Documental Institucional (Modalidade C)</title>
   <link rel="icon" type="image/svg+xml" href="/institutional/assets/favicon.svg" />
   <link rel="stylesheet" href="/institutional/institutional.css" />
 </head>
@@ -56,6 +56,11 @@
   <div id="global-alert-region" class="inst-alert-region" role="status" aria-live="polite"></div>
 
   <main id="main-content" class="inst-main" role="main">
+    <noscript>
+      <div class="inst-alert inst-alert-error" role="alert">
+        JavaScript é necessário para operar a interface institucional autenticada da JYXIA.
+      </div>
+    </noscript>
     <!-- Unauthenticated Gate -->
     <section id="unauth-gate" class="inst-card inst-auth-gate" hidden aria-labelledby="unauth-title">
       <h1 id="unauth-title">Autenticação institucional OIDC + PKCE + MFA obrigatória</h1>
@@ -386,7 +391,7 @@
                 Selecione um documento na Seção B para visualizar o PDF original e destacar evidências espaciais.
               </div>
               <div id="pdf-canvas-wrapper" class="inst-pdf-canvas-wrapper" hidden>
-                <canvas id="pdf-render-canvas"></canvas>
+                <canvas id="pdf-render-canvas" role="img" aria-label="Visualização da página do documento PDF"></canvas>
                 <div id="pdf-bbox-overlay-layer" class="inst-pdf-overlay-layer" aria-hidden="true"></div>
               </div>
             </div>
@@ -508,8 +513,8 @@
   </main>
 
   <footer class="inst-footer" role="contentinfo">
-    <span>JYXIA · Etapa 3.3.5 · Interface Institucional de Revisão Humana</span>
-    <span>Motor de Consistência 3.3.4.1 · Migration 20261122_0009 · <code>administrative_only: true</code> · <code>clinical_approval: false</code></span>
+    <span>JYXIA · Modalidade C · Interface Institucional de Revisão Humana</span>
+    <span>Motor de Consistência 3.3.4.1 · Migration 20261129_0013 · <code>administrative_only: true</code> · <code>clinical_approval: false</code></span>
   </footer>
 
   <script type="module" src="/institutional/institutional-ui.mjs"></script>

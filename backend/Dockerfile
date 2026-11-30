@@ -15,11 +15,14 @@ COPY frontend/public/assets/favicon.svg ./frontend/public/assets/favicon.svg
 
 RUN useradd --create-home --uid 10001 app \
     && mkdir -p /var/lib/jyxia/synthetic_storage \
-    && chown -R app:app /app /var/lib/jyxia
+    && chown -R root:root /app \
+    && chmod -R a-w /app \
+    && chown -R 10001:10001 /var/lib/jyxia \
+    && chmod 700 /var/lib/jyxia /var/lib/jyxia/synthetic_storage
 
-USER app
+USER 10001:10001
 WORKDIR /app/backend
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/live', timeout=2)"]
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

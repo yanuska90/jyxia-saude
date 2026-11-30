@@ -35,12 +35,24 @@ class LabHandler(SimpleHTTPRequestHandler):
         return str(FRONTEND_DIR / rel)
 
     def do_GET(self):
+        rel = unquote(urlsplit(self.path).path).lstrip('/')
+        if rel == '':
+            self.send_response(302)
+            self.send_header('Location', '/lab/lab-local.html')
+            self.end_headers()
+            return
         if not self.allowed():
             self.send_error(404)
             return
         super().do_GET()
 
     def do_HEAD(self):
+        rel = unquote(urlsplit(self.path).path).lstrip('/')
+        if rel == '':
+            self.send_response(302)
+            self.send_header('Location', '/lab/lab-local.html')
+            self.end_headers()
+            return
         if not self.allowed():
             self.send_error(404)
             return

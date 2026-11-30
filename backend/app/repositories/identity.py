@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.attributes import set_committed_value
@@ -256,6 +256,21 @@ class IdentityAndSessionRepository:
             )
 
     @staticmethod
+    def purge_expired_oidc_auth_states(session: Session, *, cutoff: datetime) -> int:
+        """Delete expired OIDC handshake states older than cutoff to prevent table growth."""
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            deleted = session.execute(
+                text("SELECT public.jyxia_purge_expired_oidc_auth_states(:p_cutoff)"),
+                {"p_cutoff": cutoff},
+            ).scalar()
+            return int(deleted or 0)
+        result = session.execute(
+            delete(OidcAuthState).where(OidcAuthState.expires_at <= cutoff)
+        )
+        return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+    @staticmethod
     def create_auth_session(
         session: Session,
         *,
@@ -324,22 +339,140 @@ class IdentityAndSessionRepository:
 
     @staticmethod
     def touch_auth_session(
-        session: Session, *, session_id: str, now: datetime, new_idle_expires_at: datetime
+        session: Session,
+        *,
+        session_id: str,
+        now: datetime,
+        new_idle_expires_at: datetime,
+        session_token_hash: str | None = None,
     ) -> None:
+        if session_token_hash is not None:
+            apply_pg_identity_context(session, session_token_hash=session_token_hash)
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            session.execute(
+                text(
+                    "SELECT public.jyxia_touch_auth_session("
+                    ":p_session_id, :p_now, :p_new_idle_expires_at)"
+                ),
+                {
+                    "p_session_id": session_id,
+                    "p_now": now,
+                    "p_new_idle_expires_at": new_idle_expires_at,
+                },
+            )
+            return
+        row = session.get(AuthSession, session_id)
+        if row is None or row.revoked_at is not None:
+            return
+        abs_exp = (
+            row.absolute_expires_at.replace(tzinfo=timezone.utc)
+            if row.absolute_expires_at.tzinfo is None
+            else row.absolute_expires_at.astimezone(timezone.utc)
+        )
+        bounded_idle = min(abs_exp, new_idle_expires_at)
         session.execute(
             update(AuthSession)
-            .where(AuthSession.id == session_id)
-            .values(last_seen_at=now, idle_expires_at=new_idle_expires_at)
+            .where(AuthSession.id == session_id, AuthSession.revoked_at.is_(None))
+            .values(last_seen_at=now, idle_expires_at=bounded_idle)
         )
 
     @staticmethod
-    def set_session_active_organization(
-        session: Session, *, session_id: str, organization_id: str | None
-    ) -> None:
+    def rotate_auth_session(
+        session: Session,
+        *,
+        old_session_id: str,
+        user_id: str,
+        external_identity_id: str,
+        target_organization_id: str,
+        old_session_token_hash: str,
+        new_session_token_hash: str,
+        new_csrf_token_hash: str,
+        auth_method: str,
+        acr: str,
+        amr_json: list[str],
+        mfa_verified_at: datetime,
+        oidc_auth_time: datetime,
+        new_idle_expires_at: datetime,
+        absolute_expires_at: datetime,
+        now: datetime,
+    ) -> AuthSession:
+        """Atomically revoke old session and create rotated session bound to target organization."""
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            apply_pg_identity_context(session, session_token_hash=old_session_token_hash)
+            new_session_id = new_uuid()
+            session.execute(
+                text(
+                    "SELECT public.jyxia_rotate_auth_session("
+                    ":p_new_session_id, :p_old_session_id, :p_target_organization_id, "
+                    ":p_new_session_token_hash, :p_new_csrf_token_hash, "
+                    ":p_new_idle_expires_at, :p_now)"
+                ),
+                {
+                    "p_new_session_id": new_session_id,
+                    "p_old_session_id": old_session_id,
+                    "p_target_organization_id": target_organization_id,
+                    "p_new_session_token_hash": new_session_token_hash,
+                    "p_new_csrf_token_hash": new_csrf_token_hash,
+                    "p_new_idle_expires_at": new_idle_expires_at,
+                    "p_now": now,
+                },
+            )
+            apply_pg_identity_context(
+                session,
+                session_token_hash=new_session_token_hash,
+                prev_session_token_hash="",
+            )
+            apply_pg_rls_context(
+                session,
+                organization_id=target_organization_id,
+                user_id=user_id,
+                session_token_hash=new_session_token_hash,
+            )
+            effective_idle = min(absolute_expires_at, new_idle_expires_at)
+            return AuthSession(
+                id=new_session_id,
+                user_id=user_id,
+                external_identity_id=external_identity_id,
+                active_organization_id=target_organization_id,
+                session_token_hash=new_session_token_hash,
+                csrf_token_hash=new_csrf_token_hash,
+                auth_method=auth_method,
+                acr=acr,
+                amr_json=amr_json,
+                mfa_verified_at=mfa_verified_at,
+                oidc_auth_time=oidc_auth_time,
+                idle_expires_at=effective_idle,
+                absolute_expires_at=absolute_expires_at,
+                last_seen_at=now,
+                revoked_at=None,
+                revocation_reason=None,
+                created_at=now,
+            )
+
         session.execute(
             update(AuthSession)
-            .where(AuthSession.id == session_id)
-            .values(active_organization_id=organization_id)
+            .where(AuthSession.id == old_session_id, AuthSession.revoked_at.is_(None))
+            .values(revoked_at=now, revocation_reason="rotated_on_organization_select")
+            .execution_options(synchronize_session=False)
+        )
+        return IdentityAndSessionRepository.create_auth_session(
+            session,
+            user_id=user_id,
+            external_identity_id=external_identity_id,
+            active_organization_id=target_organization_id,
+            session_token_hash=new_session_token_hash,
+            csrf_token_hash=new_csrf_token_hash,
+            auth_method=auth_method,
+            acr=acr,
+            amr_json=amr_json,
+            mfa_verified_at=mfa_verified_at,
+            oidc_auth_time=oidc_auth_time,
+            idle_expires_at=min(absolute_expires_at, new_idle_expires_at),
+            absolute_expires_at=absolute_expires_at,
+            now=now,
+            prev_session_token_hash=old_session_token_hash,
         )
 
     @staticmethod
@@ -375,9 +508,19 @@ class IdentityAndSessionRepository:
 
     @staticmethod
     def revoke_all_user_sessions(
-        session: Session, *, user_id: str, now: datetime, reason: str
+        session: Session,
+        *,
+        user_id: str,
+        now: datetime,
+        reason: str,
+        session_token_hash: str | None = None,
     ) -> int:
-        apply_pg_rls_context(session, organization_id=None, user_id=user_id)
+        apply_pg_rls_context(
+            session,
+            organization_id=None,
+            user_id=user_id,
+            session_token_hash=session_token_hash,
+        )
         result = session.execute(
             update(AuthSession)
             .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
@@ -387,10 +530,15 @@ class IdentityAndSessionRepository:
 
     @staticmethod
     def list_user_active_memberships(
-        session: Session, *, user_id: str
+        session: Session, *, user_id: str, session_token_hash: str | None = None
     ) -> list[tuple[OrganizationMembership, Organization]]:
         """List caller's active memberships across active organizations under PostgreSQL RLS."""
-        apply_pg_rls_context(session, organization_id=None, user_id=user_id)
+        apply_pg_rls_context(
+            session,
+            organization_id=None,
+            user_id=user_id,
+            session_token_hash=session_token_hash,
+        )
         rows = session.execute(
             select(OrganizationMembership, Organization)
             .join(Organization, Organization.id == OrganizationMembership.organization_id)
@@ -405,10 +553,19 @@ class IdentityAndSessionRepository:
 
     @staticmethod
     def get_active_membership_for_org(
-        session: Session, *, user_id: str, organization_id: str
+        session: Session,
+        *,
+        user_id: str,
+        organization_id: str,
+        session_token_hash: str | None = None,
     ) -> tuple[OrganizationMembership, Organization] | None:
         """Resolve an active membership in an active organization under tenant RLS."""
-        apply_pg_rls_context(session, organization_id=organization_id, user_id=user_id)
+        apply_pg_rls_context(
+            session,
+            organization_id=organization_id,
+            user_id=user_id,
+            session_token_hash=session_token_hash,
+        )
         row = session.execute(
             select(OrganizationMembership, Organization)
             .join(Organization, Organization.id == OrganizationMembership.organization_id)
@@ -420,7 +577,12 @@ class IdentityAndSessionRepository:
             )
         ).first()
         if row is None:
-            apply_pg_rls_context(session, organization_id=None, user_id=user_id)
+            apply_pg_rls_context(
+                session,
+                organization_id=None,
+                user_id=user_id,
+                session_token_hash=session_token_hash,
+            )
             return None
         return row[0], row[1]
 
@@ -639,17 +801,29 @@ class SecurityAuditRepository:
         raise last_error
 
     @staticmethod
-    def list_org_events(session: Session, ctx: TenantContext) -> list[SecurityAuditEvent]:
+    def list_org_events(
+        session: Session,
+        ctx: TenantContext,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[SecurityAuditEvent]:
         apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
+            session,
+            organization_id=ctx.organization_id,
+            user_id=ctx.actor_user_id,
+            session_token_hash=ctx.session_token_hash,
         )
-        return list(
-            session.scalars(
-                select(SecurityAuditEvent)
-                .where(SecurityAuditEvent.organization_id == ctx.organization_id)
-                .order_by(SecurityAuditEvent.sequence_number.asc())
-            )
+        stmt = (
+            select(SecurityAuditEvent)
+            .where(SecurityAuditEvent.organization_id == ctx.organization_id)
+            .order_by(SecurityAuditEvent.sequence_number.asc())
         )
+        if offset > 0:
+            stmt = stmt.offset(offset)
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        return list(session.scalars(stmt))
 
     @staticmethod
     def verify_chain_detailed(session: Session) -> SecurityAuditVerificationResult:

@@ -7,6 +7,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -204,11 +205,13 @@ def list_organization_cases(
         AuthorizedMembershipContext,
         Depends(require_org_permission(RbacPermission.CASE_READ)),
     ],
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> OrganizationCasesResponse:
     """List tenant-scoped administrative cases for an authorized organization member."""
     _set_no_store(response)
     ctx = _to_tenant_ctx(auth_ctx)
-    cases = CaseAndDocumentRepository.list_cases(session, ctx)
+    cases = CaseAndDocumentRepository.list_cases(session, ctx, limit=limit, offset=offset)
     ops_by_case = CaseAndDocumentRepository.summarize_cases_operational_state(
         session, ctx, cases=cases
     )
@@ -252,17 +255,24 @@ def create_organization_case(
             status_code=409,
             detail=f"DocumentCase with case_code '{payload.case_code}' already exists in organization.",
         )
-    case = InstitutionalService.create_case(
-        session,
-        ctx,
-        DocumentCaseCreateInput(
-            case_code=payload.case_code,
-            external_reference=payload.external_reference,
-            procedure_reference=payload.procedure_reference,
-            declared_laterality=payload.declared_laterality,
-        ),
-    )
-    session.commit()
+    try:
+        case = InstitutionalService.create_case(
+            session,
+            ctx,
+            DocumentCaseCreateInput(
+                case_code=payload.case_code,
+                external_reference=payload.external_reference,
+                procedure_reference=payload.procedure_reference,
+                declared_laterality=payload.declared_laterality,
+            ),
+        )
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"DocumentCase with case_code '{payload.case_code}' already exists in organization.",
+        ) from exc
     ops_by_case = CaseAndDocumentRepository.summarize_cases_operational_state(
         session, ctx, cases=[case]
     )
@@ -334,12 +344,14 @@ def list_organization_audit_events(
         AuthorizedMembershipContext,
         Depends(require_org_permission(RbacPermission.AUDIT_READ)),
     ],
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> OrganizationAuditEventsResponse:
     """List tenant-scoped immutable audit ledger and org security events (org_admin / auditor)."""
     _set_no_store(response)
     ctx = _to_tenant_ctx(auth_ctx)
-    audit_rows = AuditEventRepository.list_events(session, ctx)
-    sec_rows = SecurityAuditRepository.list_org_events(session, ctx)
+    audit_rows = AuditEventRepository.list_events(session, ctx, limit=limit, offset=offset)
+    sec_rows = SecurityAuditRepository.list_org_events(session, ctx, limit=limit, offset=offset)
     return OrganizationAuditEventsResponse(
         organization_id=auth_ctx.organization.id,
         audit_events=[
@@ -518,7 +530,16 @@ async def upload_case_document(
         raise HTTPException(status_code=415, detail=str(exc)) from exc
     except StorageUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except (ValidationError, ValueError, StorageValidationError) as exc:
+    except ValidationError as exc:
+        fields_msg = "; ".join(
+            f"{'.'.join(str(p) for p in err.get('loc', ()))}: {err.get('msg', 'invalid')}"
+            for err in exc.errors(include_url=False, include_input=False)
+        )
+        raise HTTPException(
+            status_code=422,
+            detail=fields_msg or "Invalid document ingestion metadata.",
+        ) from None
+    except (ValueError, StorageValidationError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if ingestion.idempotent_replay:
@@ -693,6 +714,10 @@ def download_document_version_content(
     headers = {
         **_NO_STORE_HEADERS,
         "Content-Disposition": f'attachment; filename="{safe_dl_name}"',
+        "Content-Security-Policy": (
+            "sandbox; default-src 'none'; script-src 'none'; "
+            "object-src 'none'; frame-ancestors 'none'"
+        ),
         "X-Document-SHA256": content_result.version.sha256_hex,
     }
     return Response(

@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import Engine
@@ -21,9 +23,10 @@ from app.core.oidc import (
     OidcProviderUnavailableError,
     StandardOidcProviderAdapter,
 )
+from app.core.rate_limit import RateLimitExceededError, SlidingWindowRateLimiter
 from app.core.rbac import AuthenticationRequiredError, AuthorizationDeniedError
 from app.db.session import create_db_engine, create_session_factory
-from app.services.storage import DocumentStoragePort, LocalControlledSyntheticStorage
+from app.services.storage import DocumentStoragePort, build_default_storage
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _INSTITUTIONAL_FRONTEND_DIR = _REPO_ROOT / "frontend" / "institutional"
@@ -75,25 +78,132 @@ _INSTITUTIONAL_ASSET_ALLOWLIST: dict[str, tuple[Path, str]] = {
     ),
 }
 
+_BODY_LIMIT_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
 
-def _build_default_storage(settings: Settings) -> LocalControlledSyntheticStorage:
-    raw_root = Path(settings.storage_root)
-    resolved_root = raw_root if raw_root.is_absolute() else (_REPO_ROOT / raw_root)
-    storage_enabled = bool(
-        settings.allow_local_synthetic_storage and settings.env in {"development", "test"}
-    )
-    return LocalControlledSyntheticStorage(
-        resolved_root,
-        enabled=storage_enabled,
-        max_bytes=settings.max_document_bytes,
-        forbidden_parent_dir=_REPO_ROOT,
-    )
+
+class _RequestBodyTooLargeError(Exception):
+    """Internal sentinel raised when a non-multipart request body exceeds max_json_body_bytes."""
+
+
+class _SecurityHeadersAndBodyLimitMiddleware:
+    """Pure ASGI middleware applying global HTTP security headers and non-multipart body ceilings."""
+
+    def __init__(self, app: Any, *, settings: Settings) -> None:
+        self._app = app
+        self._settings = settings
+        self._max_json_body_bytes = settings.max_json_body_bytes
+        self._force_hsts = settings.env in {"production", "staging"} or settings.app_base_url.startswith(
+            "https://"
+        )
+
+    def _inject_headers(
+        self,
+        raw_headers: list[tuple[bytes, bytes]],
+        *,
+        path: str,
+        is_https: bool,
+    ) -> list[tuple[bytes, bytes]]:
+        existing = {k.lower() for k, _ in raw_headers}
+        updated = list(raw_headers)
+        defaults: list[tuple[bytes, bytes]] = [
+            (b"x-content-type-options", b"nosniff"),
+            (b"x-frame-options", b"DENY"),
+            (b"referrer-policy", b"no-referrer"),
+            (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+        ]
+        if self._force_hsts or is_https:
+            defaults.append(
+                (b"strict-transport-security", b"max-age=31536000; includeSubDomains")
+            )
+        if path.startswith("/api/") and b"cache-control" not in existing:
+            defaults.append((b"cache-control", b"no-store"))
+        for key, val in defaults:
+            if key not in existing:
+                updated.append((key, val))
+                existing.add(key)
+        return updated
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        method = str(scope.get("method", "GET")).upper()
+        path = str(scope.get("path", ""))
+        is_https = str(scope.get("scheme", "http")).lower() == "https"
+        req_headers = {
+            k.lower(): v.decode("latin-1", errors="ignore")
+            for k, v in scope.get("headers", ())
+        }
+        content_type = req_headers.get(b"content-type", "").lower()
+        is_multipart = content_type.startswith("multipart/form-data")
+
+        async def _send_with_security_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                message["headers"] = self._inject_headers(
+                    list(message.get("headers", ())),
+                    path=path,
+                    is_https=is_https,
+                )
+            await send(message)
+
+        if method in _BODY_LIMIT_METHODS and not is_multipart:
+            raw_cl = req_headers.get(b"content-length", "").strip()
+            if raw_cl:
+                try:
+                    if int(raw_cl) > self._max_json_body_bytes:
+                        resp = JSONResponse(
+                            status_code=413,
+                            content={
+                                "detail": (
+                                    f"Request body exceeds maximum allowed size "
+                                    f"({self._max_json_body_bytes} bytes)."
+                                )
+                            },
+                            headers={"Cache-Control": "no-store"},
+                        )
+                        await resp(scope, receive, _send_with_security_headers)
+                        return
+                except ValueError:
+                    pass
+
+            seen_bytes = 0
+
+            async def _bounded_receive() -> dict[str, Any]:
+                nonlocal seen_bytes
+                message = await receive()
+                if message.get("type") == "http.request":
+                    body = message.get("body", b"")
+                    if body:
+                        seen_bytes += len(body)
+                        if seen_bytes > self._max_json_body_bytes:
+                            raise _RequestBodyTooLargeError()
+                return message
+
+            try:
+                await self._app(scope, _bounded_receive, _send_with_security_headers)
+            except _RequestBodyTooLargeError:
+                resp = JSONResponse(
+                    status_code=413,
+                    content={
+                        "detail": (
+                            f"Request body exceeds maximum allowed size "
+                            f"({self._max_json_body_bytes} bytes)."
+                        )
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+                await resp(scope, receive, _send_with_security_headers)
+            return
+
+        await self._app(scope, receive, _send_with_security_headers)
 
 
 def create_app(
     settings: Settings | None = None,
     *,
     engine: Engine | None = None,
+    auth_engine: Engine | None = None,
     oidc_adapter: OidcProviderAdapter | None = None,
     storage: DocumentStoragePort | None = None,
 ) -> FastAPI:
@@ -106,6 +216,14 @@ def create_app(
     if resolved_engine is None and resolved_settings.database_url:
         resolved_engine = create_db_engine(resolved_settings.database_url)
         owns_engine = True
+
+    owns_auth_engine = False
+    resolved_auth_engine = auth_engine
+    if resolved_auth_engine is None and resolved_settings.auth_database_url:
+        resolved_auth_engine = create_db_engine(resolved_settings.auth_database_url)
+        owns_auth_engine = True
+    elif resolved_auth_engine is None:
+        resolved_auth_engine = resolved_engine
 
     owns_oidc = oidc_adapter is None
     resolved_oidc: OidcProviderAdapter = (
@@ -121,26 +239,43 @@ def create_app(
         finally:
             if owns_oidc and isinstance(resolved_oidc, StandardOidcProviderAdapter):
                 resolved_oidc.close()
+            if owns_auth_engine and getattr(app.state, "auth_engine", None) is not None:
+                app.state.auth_engine.dispose()
             if owns_engine and getattr(app.state, "engine", None) is not None:
                 app.state.engine.dispose()
 
-    is_prod = resolved_settings.env == "production"
+    disable_docs = resolved_settings.env in {"production", "staging"}
     application = FastAPI(
         title=resolved_settings.app_name,
         version=resolved_settings.app_version,
-        docs_url=None if is_prod else "/docs",
-        openapi_url=None if is_prod else "/openapi.json",
+        docs_url=None if disable_docs else "/docs",
+        openapi_url=None if disable_docs else "/openapi.json",
         redoc_url=None,
         lifespan=lifespan,
     )
     application.state.settings = resolved_settings
     application.state.engine = resolved_engine
+    application.state.auth_engine = resolved_auth_engine
     application.state.oidc_adapter = resolved_oidc
     application.state.storage = (
-        storage if storage is not None else _build_default_storage(resolved_settings)
+        storage if storage is not None else build_default_storage(resolved_settings)
     )
     application.state.session_factory = (
         create_session_factory(resolved_engine) if resolved_engine is not None else None
+    )
+    application.state.auth_session_factory = (
+        create_session_factory(resolved_auth_engine)
+        if resolved_auth_engine is not None
+        else None
+    )
+    application.state.auth_rate_limiter = SlidingWindowRateLimiter(
+        max_requests=resolved_settings.auth_rate_limit_max_requests,
+        window_seconds=resolved_settings.auth_rate_limit_window_seconds,
+    )
+
+    application.add_middleware(
+        _SecurityHeadersAndBodyLimitMiddleware,
+        settings=resolved_settings,
     )
 
     if resolved_settings.cors_allowed_origins:
@@ -155,6 +290,37 @@ def create_app(
                 "X-Request-ID",
                 IDEMPOTENCY_KEY_HEADER_NAME,
             ],
+        )
+
+    @application.exception_handler(RateLimitExceededError)
+    async def _rate_limit_handler(
+        _request: Request, exc: RateLimitExceededError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": redact_sensitive_text(str(exc))},
+            headers={
+                "Cache-Control": "no-store",
+                "Retry-After": str(exc.retry_after_seconds),
+            },
+        )
+
+    @application.exception_handler(RequestValidationError)
+    async def _request_validation_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        sanitized_errors = [
+            {
+                "loc": list(err.get("loc", ())),
+                "msg": redact_sensitive_text(str(err.get("msg", "Validation error"))),
+                "type": str(err.get("type", "value_error")),
+            }
+            for err in exc.errors()
+        ]
+        return JSONResponse(
+            status_code=422,
+            content={"detail": sanitized_errors},
+            headers={"Cache-Control": "no-store"},
         )
 
     @application.exception_handler(AuthenticationRequiredError)
@@ -193,6 +359,7 @@ def create_app(
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": redact_sensitive_text(str(exc.detail))},
+            headers={"Cache-Control": "no-store"},
         )
 
     @application.exception_handler(Exception)
@@ -201,6 +368,7 @@ def create_app(
         return JSONResponse(
             status_code=500,
             content={"detail": "Internal server error."},
+            headers={"Cache-Control": "no-store"},
         )
 
     def _serve_institutional_asset(asset_key: str) -> FileResponse:

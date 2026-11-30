@@ -22,6 +22,7 @@ from app.services.storage import (
 
 _MAX_MULTIPART_HEADER_BYTES = 8 * 1024
 _MAX_TOTAL_TEXT_FIELD_BYTES = 16 * 1024
+_MAX_MULTIPART_EPILOGUE_BYTES = 1024
 _ALLOWED_FORM_FIELDS: frozenset[str] = frozenset(
     {
         "document_kind",
@@ -120,6 +121,7 @@ async def parse_multipart_document_upload(
     buffer = bytearray()
     total_stream_bytes = 0
     total_text_bytes = 0
+    epilogue_bytes = 0
     fields: dict[str, str] = {}
 
     state = "PREAMBLE"
@@ -135,6 +137,13 @@ async def parse_multipart_document_upload(
             if not chunk:
                 continue
             total_stream_bytes += len(chunk)
+            if state == "DONE":
+                epilogue_bytes += len(chunk)
+                if epilogue_bytes > _MAX_MULTIPART_EPILOGUE_BYTES:
+                    raise MultipartUploadError(
+                        "Multipart epilogue exceeds maximum allowed size."
+                    )
+                continue
             if total_stream_bytes > max_stream_bytes and active_writer is None:
                 raise StoragePayloadTooLargeError(
                     f"Multipart request body exceeds maximum allowed size ({storage.max_bytes} bytes)."
@@ -264,6 +273,13 @@ async def parse_multipart_document_upload(
                         state = "HEADERS"
 
                 elif state == "DONE":
+                    if buffer:
+                        epilogue_bytes += len(buffer)
+                        buffer.clear()
+                        if epilogue_bytes > _MAX_MULTIPART_EPILOGUE_BYTES:
+                            raise MultipartUploadError(
+                                "Multipart epilogue exceeds maximum allowed size."
+                            )
                     break
 
         if not saw_closing_boundary or state != "DONE":

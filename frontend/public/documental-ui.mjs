@@ -13,16 +13,35 @@ import {
 
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', import.meta.url).href;
 const $ = id => document.getElementById(id);
-const manifest = await fetch('./documental-manifest.json', { cache: 'no-store' }).then(r => {
-  if (!r.ok) throw Error('Não foi possível carregar os exemplos.');
-  return r.json();
-});
+let manifest = null;
+try {
+  manifest = await fetch('./documental-manifest.json', { cache: 'no-store' }).then(r => {
+    if (!r.ok) throw Error('Não foi possível carregar os exemplos.');
+    return r.json();
+  });
+} catch (err) {
+  const m = $('message');
+  if (m) {
+    m.setAttribute('role', 'alert');
+    m.classList.add('error');
+    m.textContent = 'Erro: ' + (err?.message || 'Não foi possível carregar o manifesto de exemplos.');
+  }
+  throw err;
+}
 let session = new DocumentarySession(manifest);
 let selected = null;
 let busy = false;
 let renderTicket = 0;
 let renderedDocKey = '';
 const sources = new Map();
+
+function normalizeSubfamily(val) {
+  return String(val || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
 
 const labels = {
   patient: 'Nome',
@@ -101,7 +120,18 @@ function message(text, error = false) {
 }
 function syncDocumentActions(d) {
   const state = d ? session.documentActionState(d) : null;
-  const prev = d ? session.active().filter(p => p.id !== d.id && p.kind === d.kind && p.review && p.caseId === d.caseId && (!d.subfamily || !p.subfamily || d.subfamily.toLowerCase() === p.subfamily.toLowerCase())) : [];
+  const prev = d
+    ? session
+        .active()
+        .filter(
+          p =>
+            p.id !== d.id &&
+            p.kind === d.kind &&
+            p.review &&
+            p.caseId === d.caseId &&
+            (!d.subfamily || !p.subfamily || normalizeSubfamily(d.subfamily) === normalizeSubfamily(p.subfamily))
+        )
+    : [];
   const canReplace = Boolean(state?.canReplace && prev.length);
   const canDiscard = Boolean(state?.canDiscard);
   $('previous-document').disabled = busy || !canReplace;
@@ -252,7 +282,18 @@ function renderList() {
   }
 }
 function syncPreviousOptions(d) {
-  const prevList = d ? session.active().filter(p => p.id !== d.id && p.kind === d.kind && p.review && p.caseId === d.caseId && (!d.subfamily || !p.subfamily || d.subfamily.toLowerCase() === p.subfamily.toLowerCase())) : [];
+  const prevList = d
+    ? session
+        .active()
+        .filter(
+          p =>
+            p.id !== d.id &&
+            p.kind === d.kind &&
+            p.review &&
+            p.caseId === d.caseId &&
+            (!d.subfamily || !p.subfamily || normalizeSubfamily(d.subfamily) === normalizeSubfamily(p.subfamily))
+        )
+    : [];
   const sel = $('previous-document'), currentVal = sel.value;
   sel.replaceChildren(option('', prevList.length ? 'Escolha a versão anterior' : 'Nenhuma versão anterior revisada disponível'));
   for (const previous of prevList) sel.append(option(previous.id, previous.name + ' · ' + previous.id));
@@ -270,7 +311,9 @@ function quarantineGuidance(d) {
 }
 async function renderReview() {
   const d = selected ? session.doc(selected) : null;
-  const docKey = d ? [d.id, d.status, d.supersededBy || '', d.reviewHistory.length, d.caseId || ''].join('|') : 'none';
+  const docKey = d
+    ? [d.id, d.identity || '', d.status, d.supersededBy || '', d.reviewHistory.length, d.caseId || ''].join('|')
+    : 'none';
   $('review-area').hidden = !d;
   $('empty-review').hidden = !!d;
   if (!d) {
@@ -469,16 +512,23 @@ function renderTasks() {
       row.append(text, el('span', 'Justificativa registrada', 'pill'));
     } else {
       const controls = el('div', undefined, 'task-controls'), owner = el('select'), due = el('input');
+      const taskKeySlug = String(t.id || 'task').replace(/[^a-zA-Z0-9_-]/g, '_');
+      owner.id = `task-owner-${taskKeySlug}`;
       owner.setAttribute('aria-label', 'Responsável por ' + t.title);
       owner.append(option('Revisor A', 'Revisor A'), option('Revisor B', 'Revisor B'));
       owner.value = t.assignment?.owner || 'Revisor A';
+      due.id = `task-due-${taskKeySlug}`;
       due.type = 'date';
       due.min = session.manifest.referenceDate;
       due.value = t.assignment?.due || defaultDue;
       due.setAttribute('aria-label', 'Prazo de ' + t.title);
       const ow = el('div'), dw = el('div');
-      ow.append(el('label', 'Responsável fictício'), owner);
-      dw.append(el('label', 'Prazo'), due);
+      const owLabel = el('label', 'Responsável fictício');
+      owLabel.htmlFor = owner.id;
+      const dwLabel = el('label', 'Prazo');
+      dwLabel.htmlFor = due.id;
+      ow.append(owLabel, owner);
+      dw.append(dwLabel, due);
       const assign = el('button', t.assignment ? 'Atualizar atribuição' : 'Atribuir');
       assign.type = 'button';
       assign.addEventListener('click', () => run(async () => {

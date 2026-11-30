@@ -6,6 +6,7 @@ discovery, JWKS fetching and server-to-server authorization code exchange.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 import ipaddress
 import logging
@@ -474,8 +475,8 @@ class StandardOidcProviderAdapter:
         self._metadata_lock = threading.RLock()
         self._metadata: OidcProviderMetadata | None = None
         self._metadata_fetched_at: float = 0.0
-        self._pinned_host_ips: dict[tuple[str, int], tuple[str, ...]] = {}
-        self._connection_history: list[PinnedConnectionRecord] = []
+        self._pinned_host_ips: dict[tuple[str, int], tuple[tuple[str, ...], float]] = {}
+        self._connection_history: deque[PinnedConnectionRecord] = deque(maxlen=200)
         self._jwks_cache = _JwksKeyCache(
             ttl_seconds=settings.oidc_jwks_cache_ttl_seconds,
             cooldown_seconds=settings.oidc_jwks_refresh_cooldown_seconds,
@@ -492,8 +493,16 @@ class StandardOidcProviderAdapter:
 
     def get_pinned_ips(self, hostname: str, port: int) -> tuple[str, ...]:
         key = (hostname.strip().lower().strip("[]"), port)
+        now = time.monotonic()
         with self._metadata_lock:
-            return self._pinned_host_ips.get(key, ())
+            entry = self._pinned_host_ips.get(key)
+            if entry is None:
+                return ()
+            ips, fetched_at = entry
+            if (now - fetched_at) > self._settings.oidc_dns_pin_ttl_seconds:
+                self._pinned_host_ips.pop(key, None)
+                return ()
+            return ips
 
     def invalidate_pinned_hosts(self) -> None:
         with self._metadata_lock:
@@ -632,7 +641,7 @@ class StandardOidcProviderAdapter:
                     f"Refusing non-global or private IP literal for {field_name}."
                 )
             with self._metadata_lock:
-                self._pinned_host_ips[host_key] = (canonical_ip,)
+                self._pinned_host_ips[host_key] = ((canonical_ip,), time.monotonic())
             return (canonical_ip,)
 
         if hostname in _DEV_LOOPBACK_HOSTS or hostname.endswith(".localhost"):
@@ -657,7 +666,7 @@ class StandardOidcProviderAdapter:
             else:
                 resolved_loopback = ("::1",) if hostname == "::1" else ("127.0.0.1",)
             with self._metadata_lock:
-                self._pinned_host_ips[host_key] = resolved_loopback
+                self._pinned_host_ips[host_key] = (resolved_loopback, time.monotonic())
             return resolved_loopback
 
         # 2. Resolve DNS records. Never skip resolution when oidc_allow_http_dev is False.
@@ -704,13 +713,17 @@ class StandardOidcProviderAdapter:
                 normalized_ips.append(parsed_ip)
 
         pinned_tuple = tuple(normalized_ips)
+        now = time.monotonic()
         with self._metadata_lock:
-            previous_ips = self._pinned_host_ips.get(host_key)
-            if previous_ips is not None and not (set(previous_ips) & set(pinned_tuple)):
-                raise OidcAuthenticationError(
-                    f"Refusing {field_name}: suspicious DNS rebinding address change detected."
-                )
-            self._pinned_host_ips[host_key] = pinned_tuple
+            prev_entry = self._pinned_host_ips.get(host_key)
+            if prev_entry is not None:
+                previous_ips, prev_fetched_at = prev_entry
+                within_pin_ttl = (now - prev_fetched_at) <= self._settings.oidc_dns_pin_ttl_seconds
+                if within_pin_ttl and not (set(previous_ips) & set(pinned_tuple)):
+                    raise OidcAuthenticationError(
+                        f"Refusing {field_name}: suspicious DNS rebinding address change detected."
+                    )
+            self._pinned_host_ips[host_key] = (pinned_tuple, now)
         return pinned_tuple
 
     def _validate_provider_url(

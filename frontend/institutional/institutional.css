@@ -82,6 +82,11 @@ body {
   outline-offset: 2px;
 }
 
+.inst-topbar :focus-visible {
+  outline: 3px solid #93c5fd;
+  outline-offset: 2px;
+}
+
 /* Topbar */
 .inst-topbar {
   display: flex;
@@ -377,7 +382,7 @@ textarea {
 /* Dashboard Metrics */
 .inst-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
   gap: 12px;
 }
 
@@ -566,7 +571,7 @@ textarea {
 
 .inst-summary-kv-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr));
   gap: 10px;
   margin: 0;
   padding-top: 12px;
@@ -593,7 +598,7 @@ textarea {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
   gap: 10px;
 }
 
@@ -644,7 +649,7 @@ textarea {
 /* Four Axes Grid */
 .inst-axes-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 12px;
 }
 
@@ -799,7 +804,7 @@ textarea {
 /* Forms & Human Review Panel */
 .inst-form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
   gap: 10px;
   margin-bottom: 10px;
 }
@@ -917,9 +922,12 @@ textarea {
   .inst-axis-card,
   .inst-metric-card,
   .inst-pipeline-step,
-  .inst-bbox-rect,
   .inst-btn {
-    forced-color-adjust: none;
-    border: 2px solid ButtonText;
+    border: 2px solid CanvasText;
+  }
+
+  .inst-bbox-rect {
+    border: 3px solid Highlight;
+    box-shadow: none;
   }
 }

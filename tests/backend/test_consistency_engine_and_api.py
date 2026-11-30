@@ -843,7 +843,13 @@ def test_end_to_end_pipeline_benchmark_with_15_fixtures_history_and_rls(
     org_a_id = env["org_a_id"]
     org_b_id = env["org_b_id"]
     case_b_id = env["case_b_id"]
-    worker = ProcessingWorker(create_session_factory(worker_engine), storage, env["settings"], worker_id="bench-wrk")
+    worker = ProcessingWorker(
+        create_session_factory(worker_engine),
+        storage,
+        env["settings"],
+        worker_id="bench-wrk",
+        reference_date_provider=lambda: date(2026, 11, 20),
+    )
 
     def _create_and_upload(
         client: TestClient, case_code: str, docs: list[tuple[str, DocumentKind, bytes, str]]
@@ -1132,10 +1138,29 @@ def test_end_to_end_pipeline_benchmark_with_15_fixtures_history_and_rls(
         owner_chk.rollback()
 
         if app_engine.dialect.name == "postgresql":
+            admin_a_hash = hmac_token_digest(
+                env["actors"]["admin_a"]["session_cookie"],
+                secret=env["settings"].session_secret,
+                context="session_token",
+            )
+            admin_b_hash = hmac_token_digest(
+                env["actors"]["admin_b"]["session_cookie"],
+                secret=env["settings"].session_secret,
+                context="session_token",
+            )
             with create_session_factory(app_engine)() as app_db:
                 clear_pg_rls_context(app_db)
                 assert (
                     app_db.execute(text("SELECT COUNT(*) FROM consistency_assessments")).scalar() == 0
+                )
+                # Forged Org A and Org B GUCs without session proof MUST both return 0 rows
+                apply_pg_rls_context(app_db, organization_id=org_a_id)
+                assert (
+                    app_db.execute(
+                        text("SELECT COUNT(*) FROM consistency_assessments WHERE id = :id"),
+                        {"id": assess_row},
+                    ).scalar()
+                    == 0
                 )
                 apply_pg_rls_context(app_db, organization_id=org_b_id)
                 assert (
@@ -1144,6 +1169,34 @@ def test_end_to_end_pipeline_benchmark_with_15_fixtures_history_and_rls(
                         {"id": assess_row},
                     ).scalar()
                     == 0
+                )
+                # Valid Org B session even with GUC switched to Org A MUST return 0 rows
+                apply_pg_rls_context(
+                    app_db,
+                    organization_id=org_a_id,
+                    user_id=env["actors"]["admin_b"]["user_id"],
+                    session_token_hash=admin_b_hash,
+                )
+                assert (
+                    app_db.execute(
+                        text("SELECT COUNT(*) FROM consistency_assessments WHERE id = :id"),
+                        {"id": assess_row},
+                    ).scalar()
+                    == 0
+                )
+                # Valid Org A session + Org A GUC reads its own assessment
+                apply_pg_rls_context(
+                    app_db,
+                    organization_id=org_a_id,
+                    user_id=env["actors"]["admin_a"]["user_id"],
+                    session_token_hash=admin_a_hash,
+                )
+                assert (
+                    app_db.execute(
+                        text("SELECT COUNT(*) FROM consistency_assessments WHERE id = :id"),
+                        {"id": assess_row},
+                    ).scalar()
+                    == 1
                 )
 
         # Record human reviews across active versions of BENCH-COHERENT -> transitions to CONFERIDA (#4)
@@ -1225,7 +1278,13 @@ def test_rotated_cropbox_pdfs_and_audit_zero_pii(
     app = create_app(env["settings"])
     storage = LocalControlledSyntheticStorage(env["storage_root"], enabled=True, max_bytes=20 * 1024 * 1024)
     org_a_id = env["org_a_id"]
-    worker = ProcessingWorker(create_session_factory(worker_engine), storage, env["settings"], worker_id="rot-wrk")
+    worker = ProcessingWorker(
+        create_session_factory(worker_engine),
+        storage,
+        env["settings"],
+        worker_id="rot-wrk",
+        reference_date_provider=lambda: date(2026, 11, 20),
+    )
 
     pdf_od = _build_rotated_cropbox_pdf(
         [
@@ -1693,7 +1752,13 @@ def test_real_pdf_abstained_fields_end_to_end_pipeline_and_engine_version_distin
     reviewer_id = env["actors"]["reviewer_a"]["user_id"]
 
     app_v1 = create_app(env["settings"])
-    worker = ProcessingWorker(create_session_factory(worker_engine), storage, env["settings"], worker_id="reg-wrk")
+    worker = ProcessingWorker(
+        create_session_factory(worker_engine),
+        storage,
+        env["settings"],
+        worker_id="reg-wrk",
+        reference_date_provider=lambda: date(2026, 11, 20),
+    )
 
     def _run_case_pair(case_code: str, second_pdf: bytes) -> tuple[str, dict[str, Any]]:
         seed_db = create_session_factory(migrated_engine)()

@@ -57,6 +57,7 @@ def test_production_mode_disables_all_interactive_and_openapi_docs() -> None:
             debug=False,
             log_level="INFO",
             database_url="postgresql+psycopg://jyxia_prod:Str0ng_Prod_T3st_Secr3t!@127.0.0.1:5432/jyxia_prod",
+            auth_database_url="postgresql+psycopg://jyxia_auth:Str0ng_Prod_Auth_Secr3t!@127.0.0.1:5432/jyxia_prod",
             allow_local_synthetic_storage=False,
             oidc_enabled=True,
             oidc_issuer="https://idp.exemplo.invalid",
@@ -78,8 +79,8 @@ def test_production_mode_disables_all_interactive_and_openapi_docs() -> None:
         assert client.get("/openapi.json").status_code == 404
 
 
-def test_health_live_and_ready_success(migrated_engine) -> None:
-    app = create_app(Settings(env="test"), engine=migrated_engine)
+def test_health_live_and_ready_success(app_engine) -> None:
+    app = create_app(Settings(env="test"), engine=app_engine)
     with TestClient(app) as client:
         live = client.get("/api/v1/health/live")
         assert live.status_code == 200

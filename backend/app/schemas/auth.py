@@ -8,7 +8,6 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.constants import (
-    DEFAULT_CONSISTENCY_POLICY_VERSION,
     HumanReviewAction,
     OrganizationRole,
 )
@@ -131,10 +130,10 @@ class CreateCaseRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    case_code: str = Field(min_length=3, max_length=80)
-    external_reference: str | None = Field(default=None, max_length=120)
-    procedure_reference: str | None = Field(default=None, max_length=120)
-    declared_laterality: str | None = Field(default=None, max_length=40)
+    case_code: str = Field(min_length=2, max_length=100)
+    external_reference: str | None = Field(default=None, min_length=2, max_length=128)
+    procedure_reference: str | None = Field(default=None, max_length=200)
+    declared_laterality: str | None = Field(default=None, max_length=32)
 
     @field_validator(
         "case_code",
@@ -550,9 +549,7 @@ class CreateHumanReviewRequest(BaseModel):
     original_value: str | None = Field(default=None, max_length=500)
     revised_value: str | None = Field(default=None, max_length=500)
     evidence_reference_id: str | None = Field(default=None, min_length=8, max_length=64)
-    policy_version: str = Field(
-        default=DEFAULT_CONSISTENCY_POLICY_VERSION, min_length=3, max_length=64
-    )
+    policy_version: str | None = Field(default=None, min_length=3, max_length=64)
     enqueue_comparison: bool = True
 
     @field_validator(

@@ -110,6 +110,7 @@ def main() -> int:
     realm = os.environ.get("KC_REALM", "jyxia-dev")
     admin_user = os.environ["KC_BOOTSTRAP_ADMIN_USERNAME"]
     admin_pass = os.environ["KC_BOOTSTRAP_ADMIN_PASSWORD"]
+    github_output_path = os.environ.get("GITHUB_OUTPUT", "")
     github_env_path = os.environ.get("GITHUB_ENV", "")
 
     realm_issuer = f"{kc_base}/realms/{realm}"
@@ -296,7 +297,11 @@ def main() -> int:
     ):
         print(f"::add-mask::{env_vars[secret_key]}")
 
-    if github_env_path:
+    if github_output_path:
+        with open(github_output_path, "a", encoding="utf-8") as fh:
+            for k, v in env_vars.items():
+                fh.write(f"{k}={v}\n")
+    elif github_env_path:
         with open(github_env_path, "a", encoding="utf-8") as fh:
             for k, v in env_vars.items():
                 fh.write(f"{k}={v}\n")

@@ -399,3 +399,102 @@ test('Etapa 3.3.5 (P2-02): createPdfLoadSequencer prevents slow stale PDF load f
   );
 });
 
+test('Etapa 5 (AUD-021/AUD-030): canonical automated_axes_outcome mapping and complementary fields avoid false conflicts', () => {
+  assert.equal(getAxisStatusMeta('all_ok').code, 'ok');
+  assert.equal(getAxisStatusMeta('conflict_detected').code, 'conflito');
+  assert.equal(getAxisStatusMeta('abstained').code, 'abstencao');
+  assert.equal(getAxisStatusMeta('pending').code, 'pendente');
+  assert.equal(getAxisStatusMeta('limited_scope').code, 'limited_scope');
+  assert.equal(getAxisStatusMeta('limited_scope').tone, 'ok');
+
+  const canonicalCases = [
+    {
+      case_id: 'can-conflict',
+      readiness_state: 'pendente',
+      processing_status: 'completed',
+      consistency_status: 'conflict_detected',
+      active_versions_count: 2,
+      reviewed_active_versions_count: 0,
+      human_review_completed: false,
+      has_conflict: false,
+      has_abstention: false,
+    },
+    {
+      case_id: 'can-abstained',
+      readiness_state: 'pendente',
+      processing_status: 'completed',
+      consistency_status: 'abstained',
+      active_versions_count: 2,
+      reviewed_active_versions_count: 0,
+      human_review_completed: false,
+      has_conflict: false,
+      has_abstention: false,
+    },
+    {
+      case_id: 'can-pending',
+      readiness_state: 'pendente',
+      processing_status: 'completed',
+      consistency_status: 'pending',
+      active_versions_count: 1,
+      reviewed_active_versions_count: 0,
+      human_review_completed: false,
+      has_conflict: false,
+      has_abstention: false,
+    },
+  ];
+  const m = computeDashboardMetrics(canonicalCases);
+  assert.equal(m.withConflicts, 1);
+  assert.equal(m.withAbstentions, 1);
+  assert.equal(m.awaitingProcessing, 1);
+  assert.deepEqual(
+    filterInstitutionalCases(canonicalCases, { filterId: 'conflicts' }).map((c) => c.case_id),
+    ['can-conflict']
+  );
+  assert.deepEqual(
+    filterInstitutionalCases(canonicalCases, { filterId: 'abstentions' }).map((c) => c.case_id),
+    ['can-abstained']
+  );
+  assert.deepEqual(
+    filterInstitutionalCases(canonicalCases, { filterId: 'awaiting_processing' }).map((c) => c.case_id),
+    ['can-pending']
+  );
+
+  // Stage 4 pipeline reflects canonical outcomes accurately
+  for (const [outcome, expectedState] of [
+    ['conflict_detected', 'failed'],
+    ['abstained', 'abstained'],
+    ['pending', 'pending'],
+    ['limited_scope', 'completed'],
+    ['all_ok', 'completed'],
+  ]) {
+    const stages = buildCasePipelineStages({
+      activeDocuments: [{ current_version: { version_id: 'v1' } }],
+      processingRuns: [],
+      latestAssessment: { assessment_sequence: 1, automated_axes_outcome: outcome },
+      caseReviews: { active_document_versions_count: 1, reviewed_active_versions_count: 0, human_review_completed: false },
+    });
+    assert.equal(stages[3].state, expectedState, `Outcome ${outcome} should map to ${expectedState}`);
+  }
+
+  // Complementary fields (document_type, subfamily, origin) must NEVER be flagged as conflict
+  const docPedido = {
+    fields: [
+      { field_key: 'document_type', raw_value: 'Pedido', normalized_value: 'pedido', status: 'extracted', abstained: false },
+      { field_key: 'subfamily', raw_value: 'Solicitacao', normalized_value: 'solicitacao', status: 'extracted', abstained: false },
+      { field_key: 'origin', raw_value: 'Clinica A', normalized_value: 'CLINICA A', status: 'extracted', abstained: false },
+    ],
+  };
+  const docLaudo = {
+    fields: [
+      { field_key: 'document_type', raw_value: 'Laudo', normalized_value: 'laudo', status: 'extracted', abstained: false },
+      { field_key: 'subfamily', raw_value: 'Exame', normalized_value: 'exame', status: 'extracted', abstained: false },
+      { field_key: 'origin', raw_value: 'Laboratorio B', normalized_value: 'LABORATORIO B', status: 'extracted', abstained: false },
+    ],
+  };
+  const compRows = buildSideBySideFieldComparison(docPedido, docLaudo, null);
+  for (const key of ['document_type', 'subfamily', 'origin']) {
+    const row = compRows.find((r) => r.fieldKey === key);
+    assert.equal(row.comparisonOutcome, 'complementary', `Field ${key} must be complementary, not conflict`);
+  }
+});
+

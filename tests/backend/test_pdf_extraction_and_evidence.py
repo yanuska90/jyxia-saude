@@ -694,8 +694,10 @@ def test_end_to_end_pipeline_fixture_extraction_api_and_privacy_guarantees(
     derived_sha = hashlib.sha256(derived_files[0].read_bytes()).hexdigest()
     derived_key = f"{org_a_id}/derived/{derived_files[0].name}"
 
+    from app.services.storage import StorageValidationError
+
     storage = LocalControlledSyntheticStorage(env["storage_root"], enabled=True)
-    with pytest.raises(Exception):
+    with pytest.raises(StorageValidationError):
         storage.read_synthetic_bytes(organization_id=org_a_id, storage_key=derived_key)
 
     log_blob = "\n".join(rec.getMessage() + str(getattr(rec, "__dict__", {})) for rec in caplog.records)
@@ -1136,37 +1138,42 @@ def test_pipeline_blocks_extract_without_integrity_recovers_crash_and_preserves_
 # =============================================================================
 
 
+def test_sqlite_repository_tenant_isolation_for_extracted_fields_and_evidence(
+    migrated_engine, app_engine, worker_engine, tmp_path: Path
+) -> None:
+    """Repository-level tenant scope check runnable on both SQLite and PostgreSQL."""
+    env = _seed_workspace(migrated_engine, app_engine, tmp_path)
+    app = create_app(env["settings"])
+    up_a, _ = _upload_and_process(
+        app,
+        worker_engine,
+        env["settings"],
+        env["storage_root"],
+        org_id=env["org_a_id"],
+        case_id=env["case_a_id"],
+        actor=env["actors"]["admin"],
+        filename="laudo.pdf",
+        payload=(FIXTURES_DIR / "laudo.pdf").read_bytes(),
+        mime_type="application/pdf",
+    )
+    owner_db = create_session_factory(migrated_engine)()
+    try:
+        ver_id = up_a["current_version"]["version_id"]
+        items_b, _ = ProcessingQueueRepository.list_document_version_extracted_fields(
+            owner_db,
+            TenantContext(organization_id=env["org_b_id"]),
+            document_version_id=ver_id,
+        )
+        assert items_b == []
+    finally:
+        owner_db.close()
+
+
 def test_postgresql_rls_and_tenant_isolation_for_extracted_fields_and_evidence(
     migrated_engine, app_engine, worker_engine, tmp_path: Path
 ) -> None:
     if app_engine.dialect.name != "postgresql":
-        # Still run SQLite repository tenant-boundary verification locally
-        env = _seed_workspace(migrated_engine, app_engine, tmp_path)
-        app = create_app(env["settings"])
-        up_a, _ = _upload_and_process(
-            app,
-            worker_engine,
-            env["settings"],
-            env["storage_root"],
-            org_id=env["org_a_id"],
-            case_id=env["case_a_id"],
-            actor=env["actors"]["admin"],
-            filename="laudo.pdf",
-            payload=(FIXTURES_DIR / "laudo.pdf").read_bytes(),
-            mime_type="application/pdf",
-        )
-        owner_db = create_session_factory(migrated_engine)()
-        try:
-            ver_id = up_a["current_version"]["version_id"]
-            items_b, _ = ProcessingQueueRepository.list_document_version_extracted_fields(
-                owner_db,
-                TenantContext(organization_id=env["org_b_id"]),
-                document_version_id=ver_id,
-            )
-            assert items_b == []
-        finally:
-            owner_db.close()
-        return
+        pytest.skip("PostgreSQL 16 required to validate real FORCE RLS on extracted_fields and evidence_references.")
 
     env = _seed_workspace(migrated_engine, app_engine, tmp_path)
     app = create_app(env["settings"])
@@ -1193,10 +1200,33 @@ def test_postgresql_rls_and_tenant_isolation_for_extracted_fields_and_evidence(
     finally:
         sess_no_ctx.close()
 
+    admin_a_sess_hash = hmac_token_digest(
+        env["actors"]["admin"]["session_cookie"],
+        secret=env["settings"].session_secret,
+        context="session_token",
+    )
+    admin_b_sess_hash = hmac_token_digest(
+        env["actors"]["org_b_admin"]["session_cookie"],
+        secret=env["settings"].session_secret,
+        context="session_token",
+    )
+
     sess_b = app_factory()
     try:
+        # Forged Org B GUC without session proof MUST see 0 rows
+        clear_pg_rls_context(sess_b)
         apply_pg_rls_context(
             sess_b, organization_id=env["org_b_id"], user_id=env["actors"]["org_b_admin"]["user_id"]
+        )
+        assert sess_b.execute(text("SELECT count(*) FROM extracted_fields")).scalar() == 0
+        assert sess_b.execute(text("SELECT count(*) FROM evidence_references")).scalar() == 0
+
+        # Valid Org B session MUST NOT see or mutate Org A rows
+        apply_pg_rls_context(
+            sess_b,
+            organization_id=env["org_b_id"],
+            user_id=env["actors"]["org_b_admin"]["user_id"],
+            session_token_hash=admin_b_sess_hash,
         )
         assert (
             sess_b.execute(
@@ -1222,8 +1252,19 @@ def test_postgresql_rls_and_tenant_isolation_for_extracted_fields_and_evidence(
 
     sess_a = app_factory()
     try:
+        # Forged Org A GUC without active session proof MUST return 0 rows
+        clear_pg_rls_context(sess_a)
         apply_pg_rls_context(
             sess_a, organization_id=env["org_a_id"], user_id=env["actors"]["admin"]["user_id"]
+        )
+        assert sess_a.execute(text("SELECT count(*) FROM extracted_fields")).scalar() == 0
+
+        # Valid Org A session + Org A GUC returns all 11 extracted fields
+        apply_pg_rls_context(
+            sess_a,
+            organization_id=env["org_a_id"],
+            user_id=env["actors"]["admin"]["user_id"],
+            session_token_hash=admin_a_sess_hash,
         )
         cnt_a = sess_a.execute(text("SELECT count(*) FROM extracted_fields")).scalar()
         assert cnt_a == 11

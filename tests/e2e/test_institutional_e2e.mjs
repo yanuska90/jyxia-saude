@@ -142,6 +142,8 @@ class CDP {
     this.ws = new WebSocket(wsUrl);
     this.id = 0;
     this.pending = new Map();
+    this.consoleErrors = [];
+    this.pageExceptions = [];
   }
   async connect() {
     await new Promise((resolve, reject) => {
@@ -155,6 +157,15 @@ class CDP {
         this.pending.delete(msg.id);
         if (msg.error) reject(new Error(JSON.stringify(msg.error)));
         else resolve(msg.result);
+      } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+        const text = (msg.params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+        this.consoleErrors.push(text);
+      } else if (msg.method === 'Runtime.exceptionThrown') {
+        const desc =
+          msg.params?.exceptionDetails?.exception?.description ||
+          msg.params?.exceptionDetails?.text ||
+          'Unknown Runtime.exceptionThrown';
+        this.pageExceptions.push(desc);
       }
     });
   }
@@ -876,14 +887,40 @@ async function main() {
     // =========================================================================
     await cdp.eval(`document.getElementById('btn-logout').click();`);
 
-    await waitForCondition(
-      cdp,
-      `Boolean(document.getElementById('unauth-gate')) &&
-       !document.getElementById('unauth-gate').hidden &&
-       document.getElementById('authenticated-app')?.hidden === true &&
-       window.__JYXIA_INST_DEBUG_STATE__?.authenticated === false`,
-      15000
-    );
+    if (useKeycloakOidc) {
+      // RP-initiated OIDC logout redirects browser to Keycloak end_session_endpoint;
+      // confirm Keycloak's logout confirmation prompt if shown, then land back on /institutional/.
+      await waitForCondition(
+        cdp,
+        `(() => {
+          const href = window.location.href || '';
+          const kcConfirm =
+            document.getElementById('kc-logout') ||
+            document.querySelector('input[name="confirmLogout"], button[name="confirmLogout"]');
+          if (kcConfirm) {
+            kcConfirm.click();
+            return false;
+          }
+          return (
+            href.includes('/institutional/') &&
+            Boolean(document.getElementById('unauth-gate')) &&
+            !document.getElementById('unauth-gate').hidden &&
+            document.getElementById('authenticated-app')?.hidden === true &&
+            window.__JYXIA_INST_DEBUG_STATE__?.authenticated === false
+          );
+        })()`,
+        20000
+      );
+    } else {
+      await waitForCondition(
+        cdp,
+        `Boolean(document.getElementById('unauth-gate')) &&
+         !document.getElementById('unauth-gate').hidden &&
+         document.getElementById('authenticated-app')?.hidden === true &&
+         window.__JYXIA_INST_DEBUG_STATE__?.authenticated === false`,
+        15000
+      );
+    }
 
     const postLogoutState = await cdp.eval(`({
       debugState: window.__JYXIA_INST_DEBUG_STATE__,
@@ -892,6 +929,11 @@ async function main() {
       fieldsRows: document.querySelectorAll('#version-extracted-fields-tbody tr').length,
       reviewsItems: document.querySelectorAll('#case-human-reviews-list .inst-review-item').length,
       orgOptionsCount: document.querySelectorAll('#org-select option').length,
+      pipelineStepsCount: document.querySelectorAll('#case-pipeline-stepper li').length,
+      highlightBannerHidden: Boolean(document.getElementById('pdf-highlight-banner')?.hidden),
+      downloadLinkHidden: Boolean(document.getElementById('btn-pdf-download')?.hidden),
+      kvCaseId: document.getElementById('kv-case-id')?.textContent || '',
+      metricTotal: document.getElementById('metric-total-cases')?.textContent || '',
       canvasWidth: document.getElementById('pdf-render-canvas')?.width || 0,
     })`);
 
@@ -906,6 +948,11 @@ async function main() {
     assert.equal(postLogoutState.fieldsRows, 0, 'Tabela de campos extraídos no DOM deve ser limpa no logout');
     assert.equal(postLogoutState.reviewsItems, 0, 'Lista de revisões no DOM deve ser limpa no logout');
     assert.equal(postLogoutState.orgOptionsCount, 0, 'Opções de organizações no DOM devem ser limpas no logout');
+    assert.equal(postLogoutState.pipelineStepsCount, 0, 'Stepper de pipeline (#case-pipeline-stepper) deve ser limpo no logout');
+    assert.equal(postLogoutState.highlightBannerHidden, true, 'Banner de destaque PDF deve ser ocultado no logout');
+    assert.equal(postLogoutState.downloadLinkHidden, true, 'Link de download PDF deve ser ocultado no logout');
+    assert.equal(postLogoutState.kvCaseId, '—', 'ID de caso no KV deve ser resetado no logout');
+    assert.equal(postLogoutState.metricTotal, '0', 'Métricas do painel devem ser zeradas no logout');
     assert.equal(postLogoutState.canvasWidth, 0, 'Canvas PDF deve ser zerado no logout');
 
     const postLogoutCookies = await getAppCookies(cdp, `${appBaseUrl}/`);
@@ -916,6 +963,16 @@ async function main() {
       fetch('/api/v1/auth/session', { credentials: 'same-origin' }).then((r) => r.status)
     `);
     assert.equal(sessionStatusAfterLogout, 401, '/api/v1/auth/session deve retornar 401 após logout');
+    assert.deepEqual(
+      cdp.consoleErrors,
+      [],
+      `Erros de console JS inesperados durante E2E institucional: ${JSON.stringify(cdp.consoleErrors)}`
+    );
+    assert.deepEqual(
+      cdp.pageExceptions,
+      [],
+      `Exceções JS não tratadas durante E2E institucional: ${JSON.stringify(cdp.pageExceptions)}`
+    );
 
     console.log(
       `INSTITUTIONAL_E2E_ALL_PASSED: auth_mode=${harnessReport.auth_mode} + Org Switch & RLS Isolation + UI Case/PDF Upload + Worker + Scenario A (conferida) + Scenario B (bloqueado preserved) + PDF.js bbox + Logout & State Cleanup`

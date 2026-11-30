@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import time
 from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
@@ -68,6 +69,8 @@ def _login_user_via_bff(
 
 def test_identity_issuer_subject_binding_blocks_unprovisioned_and_email_spoof(
     migrated_engine,
+    app_engine,
+    auth_engine,
 ) -> None:
     idp = MockOidcProviderState()
     settings = _oidc_settings()
@@ -104,7 +107,7 @@ def test_identity_issuer_subject_binding_blocks_unprovisioned_and_email_spoof(
     finally:
         db.close()
 
-    app = create_app(settings, engine=migrated_engine, oidc_adapter=adapter)
+    app = create_app(settings, engine=app_engine, auth_engine=auth_engine, oidc_adapter=adapter)
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
         # 1. Bound user changes email at IdP -> still resolves cleanly via (issuer, subject)!
         s1, _csrf1 = _login_user_via_bff(
@@ -174,7 +177,9 @@ def test_identity_issuer_subject_binding_blocks_unprovisioned_and_email_spoof(
         assert SecurityAuditRepository.verify_chain(verify_session)
 
 
-def test_session_timeouts_csrf_origin_logout_and_user_suspension(migrated_engine) -> None:
+def test_session_timeouts_csrf_origin_logout_and_user_suspension(
+    migrated_engine, app_engine, auth_engine
+) -> None:
     idp = MockOidcProviderState()
     settings = _oidc_settings(session_idle_timeout_seconds=120, session_absolute_timeout_seconds=600)
     adapter = StandardOidcProviderAdapter(settings, transport=idp.transport())
@@ -196,7 +201,7 @@ def test_session_timeouts_csrf_origin_logout_and_user_suspension(migrated_engine
     finally:
         db.close()
 
-    app = create_app(settings, engine=migrated_engine, oidc_adapter=adapter)
+    app = create_app(settings, engine=app_engine, auth_engine=auth_engine, oidc_adapter=adapter)
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
         _, csrf_tok = _login_user_via_bff(
             client, idp, sub="sub-sess", email="sess@jyxia.local", code="c-s1"
@@ -327,18 +332,15 @@ def test_session_timeouts_csrf_origin_logout_and_user_suspension(migrated_engine
         assert sess_id_2 != sess_id
         db_exp = factory()
         try:
-            now_utc = datetime.now(timezone.utc)
             db_exp.execute(
                 update(AuthSession)
                 .where(AuthSession.id == sess_id_2)
-                .values(
-                    created_at=now_utc - timedelta(minutes=10),
-                    idle_expires_at=now_utc - timedelta(seconds=5),
-                )
+                .values(idle_expires_at=AuthSession.created_at)
             )
             db_exp.commit()
         finally:
             db_exp.close()
+        time.sleep(0.02)
         assert client.get("/api/v1/me").status_code == 401
 
         # Simulate absolute timeout expiry + bulk revocation cleanly as well
@@ -351,14 +353,14 @@ def test_session_timeouts_csrf_origin_logout_and_user_suspension(migrated_engine
                 update(AuthSession)
                 .where(AuthSession.id == sess_id_abs)
                 .values(
-                    created_at=now_utc - timedelta(hours=10),
                     idle_expires_at=now_utc + timedelta(minutes=5),
-                    absolute_expires_at=now_utc - timedelta(seconds=10),
+                    absolute_expires_at=AuthSession.created_at,
                 )
             )
             db_abs.commit()
         finally:
             db_abs.close()
+        time.sleep(0.02)
         assert client.get("/api/v1/me").status_code == 401
 
         # Third login -> simulate ExternalIdentity SUSPENDED status mid-session -> immediately rejected 401!
@@ -400,7 +402,9 @@ def test_session_timeouts_csrf_origin_logout_and_user_suspension(migrated_engine
         assert SecurityAuditRepository.verify_chain(verify_session)
 
 
-def test_complete_five_role_rbac_matrix_and_multi_tenant_isolation(migrated_engine) -> None:
+def test_complete_five_role_rbac_matrix_and_multi_tenant_isolation(
+    migrated_engine, app_engine, auth_engine
+) -> None:
     idp = MockOidcProviderState()
     settings = _oidc_settings()
     adapter = StandardOidcProviderAdapter(settings, transport=idp.transport())
@@ -467,7 +471,7 @@ def test_complete_five_role_rbac_matrix_and_multi_tenant_isolation(migrated_engi
     finally:
         db.close()
 
-    app = create_app(settings, engine=migrated_engine, oidc_adapter=adapter)
+    app = create_app(settings, engine=app_engine, auth_engine=auth_engine, oidc_adapter=adapter)
 
     # 1. Verify full 5-role RBAC permission matrix, zero cross-tenant access to org_b,
     #    and canonical external serialization of 'document_reviewer' in JSON and OpenAPI (ACH-10)

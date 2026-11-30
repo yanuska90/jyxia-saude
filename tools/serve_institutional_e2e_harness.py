@@ -5,7 +5,7 @@ Supports:
 - Mandatory PostgreSQL 16 mode in CI (`JYXIA_E2E_REQUIRE_POSTGRES=1` / `--require-postgres`) with strict
   role separation (`jyxia_app` for HTTP backend, `jyxia_worker` for worker subprocess, and
   `jyxia_migration_owner` exclusively for identity bootstrap), `NOBYPASSRLS` and `FORCE ROW LEVEL SECURITY`
-  verification, and Alembic revision `20261125_0010` validation without silent SQLite fallback.
+  verification, and Alembic revision `20261129_0011` validation without silent SQLite fallback.
 - Local file-based SQLite multiprocess fallback when PostgreSQL is not configured and
   `JYXIA_E2E_REQUIRE_POSTGRES` is not active.
 - Real independent worker subprocess (`python -m app.worker`) with `PYTHONSAFEPATH=1`, explicit minimal
@@ -82,7 +82,7 @@ from tests.backend.test_human_review_and_institutional_ui import (  # noqa: E402
     _build_synthetic_selectable_pdf,
 )
 
-EXPECTED_ALEMBIC_HEAD = "20261125_0010"
+EXPECTED_ALEMBIC_HEAD = "20261129_0013"
 
 REQUIRED_FORCE_RLS_TABLES: tuple[str, ...] = (
     "organization_memberships",
@@ -97,6 +97,7 @@ REQUIRED_FORCE_RLS_TABLES: tuple[str, ...] = (
     "consistency_axis_evidences",
     "human_reviews",
     "audit_events",
+    "security_auth_events",
     "external_identities",
     "oidc_auth_states",
     "auth_sessions",
@@ -1290,11 +1291,17 @@ def _build_valid_audit_append_params(
     *,
     target_org: str,
     actor_user: str,
+    session_token_hash: str | None = None,
     event_type: str = "RLS_AUDIT_PROBE",
 ) -> dict[str, Any]:
-    """Query the current tenant audit head as jyxia_app under valid tenant GUC and compute valid parameters."""
+    """Query the current tenant audit head as jyxia_app under valid tenant/session context and compute parameters."""
     clear_pg_rls_context(app_sess)
-    apply_pg_rls_context(app_sess, organization_id=target_org, user_id=actor_user)
+    apply_pg_rls_context(
+        app_sess,
+        organization_id=target_org,
+        user_id=actor_user,
+        session_token_hash=session_token_hash,
+    )
     head_row = app_sess.execute(
         text(
             "SELECT sequence_number, event_hash "
@@ -1365,6 +1372,9 @@ def _build_not_applicable_sqlite_rls_matrix() -> dict[str, Any]:
         "forged_tenant_controls": {
             "session_gate_without_guc_blocked": "not_applicable_sqlite",
             "same_tenant_read_with_forged_guc": "not_applicable_sqlite",
+            "cross_tenant_read_with_forged_guc_blocked": "not_applicable_sqlite",
+            "valid_session_forged_cross_org_guc_blocked": "not_applicable_sqlite",
+            "forged_user_membership_blocked": "not_applicable_sqlite",
             "cross_tenant_write_blocked": "not_applicable_sqlite",
             "unauthorized_audit_append_blocked": "not_applicable_sqlite",
         },
@@ -1376,6 +1386,10 @@ UI_UPLOAD_FILENAME = "solicitacao-ui-upload-336.pdf"
 SECONDARY_ORG_CASE_CODE = "CASO-ORG2-ISOLADO"
 
 
+def _recent_iso_date(days_ago: int) -> str:
+    return (datetime.now(timezone.utc).date() - timedelta(days=days_ago)).isoformat()
+
+
 def _build_ui_upload_synthetic_pdf() -> tuple[bytes, str]:
     pdf_bytes = _build_synthetic_selectable_pdf(
         [
@@ -1385,7 +1399,7 @@ def _build_ui_upload_synthetic_pdf() -> tuple[bytes, str]:
             "Paciente: Beatriz Sintetica Upload",
             "Nascimento: 1982-04-19",
             "Identificador: CPF-SYN-336-UI",
-            "Emissao: 2026-10-18",
+            f"Emissao: {_recent_iso_date(3)}",
             "Procedimento: Facoemulsificacao com implante de lente intraocular",
             "Sistema: TUSS",
             "Codigo: 31309054",
@@ -1673,7 +1687,7 @@ def _seed_harness_data(
                     "Paciente: Helena Sintetica Oliveira",
                     "Nascimento: 1975-08-14",
                     "Identificador: CPF-SYN-335-01",
-                    "Emissao: 2026-10-10",
+                    f"Emissao: {_recent_iso_date(7)}",
                     "Procedimento: Facoemulsificacao com implante de lente intraocular",
                     "Sistema: TUSS",
                     "Codigo: 31309054",
@@ -1700,7 +1714,7 @@ def _seed_harness_data(
                     "Paciente: Helena Sintetica Oliveira",
                     "Nascimento: 1975-08-14",
                     "Identificador: CPF-SYN-335-01",
-                    "Emissao: 2026-10-12",
+                    f"Emissao: {_recent_iso_date(5)}",
                     "Procedimento: Facoemulsificacao com implante de lente intraocular",
                     "Sistema: TUSS",
                     "Codigo: 31309054",
@@ -1739,7 +1753,7 @@ def _seed_harness_data(
                     "Paciente: Marcos Sintetico Souza",
                     "Nascimento: 1968-02-20",
                     "Identificador: CPF-SYN-335-02",
-                    "Emissao: 2026-10-15",
+                    f"Emissao: {_recent_iso_date(4)}",
                     "Procedimento: Facoemulsificacao",
                     "Sistema: TUSS",
                     "Codigo: 31309054",
@@ -1764,7 +1778,7 @@ def _seed_harness_data(
                     "Paciente: Marcos Sintetico Souza",
                     "Nascimento: 1968-02-20",
                     "Identificador: CPF-SYN-335-02",
-                    "Emissao: 2026-10-15",
+                    f"Emissao: {_recent_iso_date(4)}",
                     "Procedimento: Facoemulsificacao",
                     "Sistema: TUSS",
                     "Codigo: 31309054",
@@ -1943,8 +1957,8 @@ def _run_self_test_fail_closed() -> None:
 
 def _run_self_test_rls_verification_regressions() -> None:
     """Verify dialect-aware RLS verification assertions, SQLSTATE P0001/42501 validators, and forged context classification."""
-    # 1. Verify REQUIRED_FORCE_RLS_TABLES contains the 15 mandatory tables
-    expected_15_tables = (
+    # 1. Verify REQUIRED_FORCE_RLS_TABLES contains all 16 mandatory tables (including security_auth_events under 20261129_0011)
+    expected_16_tables = (
         "organization_memberships",
         "document_cases",
         "documents",
@@ -1957,12 +1971,13 @@ def _run_self_test_rls_verification_regressions() -> None:
         "consistency_axis_evidences",
         "human_reviews",
         "audit_events",
+        "security_auth_events",
         "external_identities",
         "oidc_auth_states",
         "auth_sessions",
     )
-    assert len(REQUIRED_FORCE_RLS_TABLES) == 15, len(REQUIRED_FORCE_RLS_TABLES)
-    assert tuple(REQUIRED_FORCE_RLS_TABLES) == expected_15_tables, REQUIRED_FORCE_RLS_TABLES
+    assert len(REQUIRED_FORCE_RLS_TABLES) == 16, len(REQUIRED_FORCE_RLS_TABLES)
+    assert tuple(REQUIRED_FORCE_RLS_TABLES) == expected_16_tables, REQUIRED_FORCE_RLS_TABLES
 
     # 2. Verify SQLite non-applicable matrix helper
     sqlite_matrix = _build_not_applicable_sqlite_rls_matrix()
@@ -2138,11 +2153,7 @@ def _run_self_test_rls_verification_regressions() -> None:
         scenarios: dict[str, dict[str, Any]] = {}
         for name in _REQUIRED_RLS_SCENARIO_NAMES:
             scenarios[name] = {
-                "status": (
-                    "passed_with_documented_limitation"
-                    if name == "forged_tenant_context"
-                    else "passed"
-                ),
+                "status": "passed",
                 "backend": "postgresql",
                 "current_user": "jyxia_app",
                 "query_or_function": "probe",
@@ -2152,14 +2163,17 @@ def _run_self_test_rls_verification_regressions() -> None:
                 "evidence": "verified",
             }
         return {
-            "status": "passed_with_documented_limitation",
+            "status": "passed",
             "backend": "postgresql",
             "current_user": "jyxia_app",
             "force_rls_validated": True,
             "scenarios": scenarios,
             "forged_tenant_controls": {
                 "session_gate_without_guc_blocked": "passed",
-                "same_tenant_read_with_forged_guc": "documented_limitation",
+                "same_tenant_read_with_forged_guc": "passed",
+                "cross_tenant_read_with_forged_guc_blocked": "passed",
+                "valid_session_forged_cross_org_guc_blocked": "passed",
+                "forged_user_membership_blocked": "passed",
                 "cross_tenant_write_blocked": "passed",
                 "unauthorized_audit_append_blocked": "passed",
             },
@@ -2351,9 +2365,11 @@ def _run_self_test_rls_verification_regressions() -> None:
                     f"Expected failure when scenario '{sc_name}' has status '{bad_sc_status}'"
                 )
 
-    # Scenario 7: if same_tenant_read_with_forged_guc is 'passed' instead of 'documented_limitation', MUST fail
+    # Scenario 7: documented_limitation and passed_with_documented_limitation are no longer accepted
     bad_forged_matrix = _make_valid_pg_matrix()
-    bad_forged_matrix["forged_tenant_controls"]["same_tenant_read_with_forged_guc"] = "passed"
+    bad_forged_matrix["forged_tenant_controls"]["same_tenant_read_with_forged_guc"] = (
+        "documented_limitation"
+    )
     try:
         _assert_database_audit_verification(
             {**pg_ver, "rls_proof_matrix": bad_forged_matrix},
@@ -2367,7 +2383,25 @@ def _run_self_test_rls_verification_regressions() -> None:
         assert "Invalid forged_tenant_controls classification" in str(exc)
     else:
         raise AssertionError(
-            "Expected failure when same_tenant_read_with_forged_guc is falsely marked 'passed'"
+            "Expected failure when same_tenant_read_with_forged_guc is 'documented_limitation'"
+        )
+
+    bad_header_matrix = _make_valid_pg_matrix()
+    bad_header_matrix["status"] = "passed_with_documented_limitation"
+    try:
+        _assert_database_audit_verification(
+            {**pg_ver, "rls_proof_matrix": bad_header_matrix},
+            require_postgres=True,
+            require_keycloak=True,
+            org_a_id="org-a",
+            org_b_id="org-b",
+            db_mode="postgresql",
+        )
+    except RuntimeError as exc:
+        assert "Invalid PostgreSQL RLS proof matrix header" in str(exc)
+    else:
+        raise AssertionError(
+            "Expected failure when rls_proof_matrix header has 'passed_with_documented_limitation'"
         )
 
 
@@ -3186,6 +3220,7 @@ def _collect_database_audit_verification(
                     app_sess,
                     target_org=target_org,
                     actor_user=actor_user,
+                    session_token_hash=ctx_sess_hash,
                 )
                 clear_pg_rls_context(app_sess)
                 apply_pg_rls_context(app_sess, organization_id=ctx_org, user_id=ctx_user)
@@ -3303,6 +3338,7 @@ def _collect_database_audit_verification(
                 app_sess,
                 target_org=org_a_id,
                 actor_user=seed_actor_id,
+                session_token_hash=valid_seed_hash,
             )
             clear_pg_rls_context(app_sess)
             valid_resolved = IdentityAndSessionRepository.get_session_with_identity(
@@ -3396,10 +3432,21 @@ def _collect_database_audit_verification(
                 expected_definer_msg="Audit append rejected: runtime role requires valid authenticated session_token_hash proof",
             )
 
-            # 6. Unauthorized organization (org_unassoc_id) -> Access blocked
+            # 6. Unauthorized organization (org_unassoc_id) under a valid active session ->
+            #    Authorized Org A membership IS visible, while unassociated Org returns None
+            #    and SECURITY DEFINER audit append rejects target_org != session.active_organization_id.
             clear_pg_rls_context(app_sess)
+            assoc_membership = IdentityAndSessionRepository.get_active_membership_for_org(
+                app_sess,
+                user_id=seed_actor_id,
+                organization_id=org_a_id,
+                session_token_hash=valid_seed_hash,
+            )
             unassoc_membership = IdentityAndSessionRepository.get_active_membership_for_org(
-                app_sess, user_id=reviewer_id, organization_id=org_unassoc_id
+                app_sess,
+                user_id=seed_actor_id,
+                organization_id=org_unassoc_id,
+                session_token_hash=valid_seed_hash,
             )
             app_sess.rollback()
             unassoc_expected_msg = "Audit append rejected: session active_organization_id"
@@ -3412,7 +3459,8 @@ def _collect_database_audit_verification(
                 expected_message_substring=unassoc_expected_msg,
             )
             unassoc_ok = (
-                unassoc_membership is None
+                assoc_membership is not None
+                and unassoc_membership is None
                 and bool(unassoc_definer_res["blocked"])
                 and unassoc_definer_res["sqlstate"] == "P0001"
                 and "does not match target organization" in unassoc_definer_res["actual_message"]
@@ -3422,17 +3470,19 @@ def _collect_database_audit_verification(
                 "backend": "postgresql",
                 "current_user": pg_current_user,
                 "query_or_function": (
-                    "IdentityAndSessionRepository.get_active_membership_for_org + "
+                    "IdentityAndSessionRepository.get_active_membership_for_org(session_token_hash=...) + "
                     "public.jyxia_append_audit_event"
                 ),
                 "rows_returned": {
-                    "organization_memberships": 0 if unassoc_membership is None else 1,
+                    "authorized_organization_memberships": 1 if assoc_membership is not None else 0,
+                    "unauthorized_organization_memberships": 0 if unassoc_membership is None else 1,
                 },
                 "sqlstate": unassoc_definer_res["sqlstate"],
                 "expected_message": unassoc_expected_msg,
                 "actual_message": unassoc_definer_res["actual_message"],
                 "evidence": (
-                    "Unassociated organization returned 0 memberships under RLS and "
+                    "Under valid active session proof, authorized organization membership resolved (1 row), "
+                    "unassociated organization returned 0 memberships under RLS, and "
                     f"public.jyxia_append_audit_event rejected with SQLSTATE {unassoc_definer_res['sqlstate']} "
                     f"({unassoc_definer_res['actual_message']})."
                 ),
@@ -3460,9 +3510,8 @@ def _collect_database_audit_verification(
                 else "failed"
             )
 
-            # 7B. Without session, but with app.current_organization_id manually set on a direct jyxia_app connection:
-            #     auth_sessions and external_identities remain 0 rows, while p_document_cases_tenant_isolation
-            #     returns same-tenant document_cases (documented architectural boundary, never classified as passed).
+            # 7B. Without session, manual app.current_organization_id (Org A) on a direct jyxia_app connection:
+            #     ALL operational, audit, membership, and identity tables MUST return 0 rows under 20261129_0011 RLS.
             clear_pg_rls_context(app_sess)
             apply_pg_rls_context(app_sess, organization_id=org_a_id, user_id=reviewer_id)
             forged_vis_sess = int(
@@ -3478,20 +3527,202 @@ def _collect_database_audit_verification(
                 ).scalar()
                 or 0
             )
+            same_tenant_docs_7b = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM documents WHERE organization_id = :oid"),
+                    {"oid": org_a_id},
+                ).scalar()
+                or 0
+            )
+            same_tenant_reviews_7b = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM human_reviews WHERE organization_id = :oid"),
+                    {"oid": org_a_id},
+                ).scalar()
+                or 0
+            )
+            same_tenant_audit_7b = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM audit_events WHERE organization_id = :oid"),
+                    {"oid": org_a_id},
+                ).scalar()
+                or 0
+            )
+            same_tenant_sec_audit_7b = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM security_auth_events WHERE organization_id = :oid"),
+                    {"oid": org_a_id},
+                ).scalar()
+                or 0
+            )
+            same_tenant_memberships_7b = int(
+                app_sess.execute(text("SELECT count(*) FROM organization_memberships")).scalar()
+                or 0
+            )
             app_sess.rollback()
-            if forged_vis_sess == 0 and forged_vis_ident == 0 and same_tenant_cases_7b > 0:
-                same_tenant_read_with_forged_guc = "documented_limitation"
-            else:
-                same_tenant_read_with_forged_guc = "failed"
+            same_tenant_read_with_forged_guc = (
+                "passed"
+                if (
+                    forged_vis_sess == 0
+                    and forged_vis_ident == 0
+                    and same_tenant_cases_7b == 0
+                    and same_tenant_docs_7b == 0
+                    and same_tenant_reviews_7b == 0
+                    and same_tenant_audit_7b == 0
+                    and same_tenant_sec_audit_7b == 0
+                    and same_tenant_memberships_7b == 0
+                )
+                else "failed"
+            )
 
-            # 7C. Cross-tenant INSERT into Org B while context is Org A -> blocked by WITH CHECK (SQLSTATE 42501)
+            # 7B-cross. Without session, forged Org B GUC MUST also return 0 rows across operational/audit/membership tables
             clear_pg_rls_context(app_sess)
-            apply_pg_rls_context(app_sess, organization_id=org_a_id, user_id=reviewer_id)
+            apply_pg_rls_context(app_sess, organization_id=org_b_id, user_id=seed_actor_id)
+            forged_org_b_cases = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM document_cases WHERE organization_id = :oid"),
+                    {"oid": org_b_id},
+                ).scalar()
+                or 0
+            )
+            forged_org_b_audit = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM audit_events WHERE organization_id = :oid"),
+                    {"oid": org_b_id},
+                ).scalar()
+                or 0
+            )
+            forged_org_b_memberships = int(
+                app_sess.execute(text("SELECT count(*) FROM organization_memberships")).scalar()
+                or 0
+            )
+            app_sess.rollback()
+            cross_tenant_read_with_forged_guc_blocked = (
+                "passed"
+                if (
+                    forged_org_b_cases == 0
+                    and forged_org_b_audit == 0
+                    and forged_org_b_memberships == 0
+                )
+                else "failed"
+            )
+
+            # 7B-session-cross. Valid Org A session (valid_seed_hash) with GUC manually switched to Org B MUST see 0 Org B operational/audit rows
+            clear_pg_rls_context(app_sess)
+            apply_pg_rls_context(
+                app_sess,
+                organization_id=org_b_id,
+                user_id=seed_actor_id,
+                session_token_hash=valid_seed_hash,
+            )
+            sess_a_forged_b_cases = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM document_cases WHERE organization_id = :oid"),
+                    {"oid": org_b_id},
+                ).scalar()
+                or 0
+            )
+            sess_a_forged_b_docs = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM documents WHERE organization_id = :oid"),
+                    {"oid": org_b_id},
+                ).scalar()
+                or 0
+            )
+            sess_a_forged_b_audit = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM audit_events WHERE organization_id = :oid"),
+                    {"oid": org_b_id},
+                ).scalar()
+                or 0
+            )
+            sess_a_forged_b_sec = int(
+                app_sess.execute(
+                    text("SELECT count(*) FROM security_auth_events WHERE organization_id = :oid"),
+                    {"oid": org_b_id},
+                ).scalar()
+                or 0
+            )
+            app_sess.rollback()
+            valid_session_forged_cross_org_guc_blocked = (
+                "passed"
+                if (
+                    sess_a_forged_b_cases == 0
+                    and sess_a_forged_b_docs == 0
+                    and sess_a_forged_b_audit == 0
+                    and sess_a_forged_b_sec == 0
+                )
+                else "failed"
+            )
+
+            # 7B-user-spoof. Forged app.current_user_id without session (or cross-user under another session) MUST NOT expose memberships
+            clear_pg_rls_context(app_sess)
+            apply_pg_rls_context(app_sess, organization_id=None, user_id=reviewer_id)
+            forged_user_only_memberships = int(
+                app_sess.execute(text("SELECT count(*) FROM organization_memberships")).scalar()
+                or 0
+            )
+            app_sess.rollback()
+            clear_pg_rls_context(app_sess)
+            apply_pg_rls_context(
+                app_sess,
+                organization_id=org_b_id,
+                user_id=reviewer_id,
+                session_token_hash=valid_seed_hash,
+            )
+            cross_user_memberships_in_org_b = int(
+                app_sess.execute(
+                    text(
+                        "SELECT count(*) FROM organization_memberships "
+                        "WHERE user_id <> :sid"
+                    ),
+                    {"sid": seed_actor_id},
+                ).scalar()
+                or 0
+            )
+            app_sess.rollback()
+            forged_user_membership_blocked = (
+                "passed"
+                if (forged_user_only_memberships == 0 and cross_user_memberships_in_org_b == 0)
+                else "failed"
+            )
+
+            # 7C. Direct INSERT into Org B without session AND with Org A session + forged Org B GUC -> blocked by WITH CHECK (SQLSTATE 42501)
+            clear_pg_rls_context(app_sess)
+            apply_pg_rls_context(app_sess, organization_id=org_b_id, user_id=reviewer_id)
+            insert_probe_no_sess: dict[str, Any] = {
+                "blocked": False,
+                "sqlstate": None,
+                "expected_message": "new row violates row-level security policy",
+                "actual_message": "Sessionless INSERT unexpectedly succeeded",
+            }
+            try:
+                app_sess.execute(
+                    text(
+                        "INSERT INTO document_cases "
+                        "(id, organization_id, case_code, readiness_state, administrative_only, "
+                        "clinical_approval, created_at, updated_at) "
+                        "VALUES ('forged-rls-case-nosess', :org_b, 'FORGED-NS-B', 'pendente', TRUE, FALSE, now(), now())"
+                    ),
+                    {"org_b": org_b_id},
+                )
+                app_sess.rollback()
+            except BaseException as exc:
+                app_sess.rollback()
+                insert_probe_no_sess = _validate_pg_rls_with_check_exception(exc)
+
+            clear_pg_rls_context(app_sess)
+            apply_pg_rls_context(
+                app_sess,
+                organization_id=org_b_id,
+                user_id=seed_actor_id,
+                session_token_hash=valid_seed_hash,
+            )
             insert_probe: dict[str, Any] = {
                 "blocked": False,
                 "sqlstate": None,
                 "expected_message": "new row violates row-level security policy",
-                "actual_message": "INSERT unexpectedly succeeded",
+                "actual_message": "Cross-tenant INSERT with Org A session unexpectedly succeeded",
             }
             try:
                 app_sess.execute(
@@ -3510,7 +3741,12 @@ def _collect_database_audit_verification(
 
             cross_tenant_write_blocked = (
                 "passed"
-                if (insert_probe["blocked"] and insert_probe["sqlstate"] == "42501")
+                if (
+                    insert_probe_no_sess["blocked"]
+                    and insert_probe_no_sess["sqlstate"] == "42501"
+                    and insert_probe["blocked"]
+                    and insert_probe["sqlstate"] == "42501"
+                )
                 else "failed"
             )
 
@@ -3537,23 +3773,23 @@ def _collect_database_audit_verification(
             forged_controls = {
                 "session_gate_without_guc_blocked": session_gate_without_guc_blocked,
                 "same_tenant_read_with_forged_guc": same_tenant_read_with_forged_guc,
+                "cross_tenant_read_with_forged_guc_blocked": cross_tenant_read_with_forged_guc_blocked,
+                "valid_session_forged_cross_org_guc_blocked": valid_session_forged_cross_org_guc_blocked,
+                "forged_user_membership_blocked": forged_user_membership_blocked,
                 "cross_tenant_write_blocked": cross_tenant_write_blocked,
                 "unauthorized_audit_append_blocked": unauthorized_audit_append_blocked,
             }
-            scenario_7_ok = (
-                session_gate_without_guc_blocked == "passed"
-                and same_tenant_read_with_forged_guc == "documented_limitation"
-                and cross_tenant_write_blocked == "passed"
-                and unauthorized_audit_append_blocked == "passed"
-            )
+            scenario_7_ok = all(val == "passed" for val in forged_controls.values())
             scenarios_map["forged_tenant_context"] = {
-                "status": "passed_with_documented_limitation" if scenario_7_ok else "failed",
+                "status": "passed" if scenario_7_ok else "failed",
                 "backend": "postgresql",
                 "current_user": pg_current_user,
                 "query_or_function": (
                     "7A: get_session_with_identity + SELECT document_cases without GUC; "
-                    "7B: SELECT auth_sessions/external_identities/document_cases with manual org GUC; "
-                    "7C: cross-tenant INSERT INTO document_cases; "
+                    "7B: sessionless manual org A/B GUC SELECT across operational/audit/membership/identity tables; "
+                    "7B-session-cross: Org A session with manual Org B GUC SELECT; "
+                    "7B-user-spoof: forged app.current_user_id SELECT on organization_memberships; "
+                    "7C: sessionless & cross-tenant INSERT INTO document_cases; "
                     "7D: cross-tenant public.jyxia_append_audit_event"
                 ),
                 "rows_returned": {
@@ -3561,43 +3797,53 @@ def _collect_database_audit_verification(
                     "7b_auth_sessions_with_manual_guc": forged_vis_sess,
                     "7b_external_identities_with_manual_guc": forged_vis_ident,
                     "7b_same_tenant_document_cases_with_manual_guc": same_tenant_cases_7b,
+                    "7b_same_tenant_documents_with_manual_guc": same_tenant_docs_7b,
+                    "7b_same_tenant_human_reviews_with_manual_guc": same_tenant_reviews_7b,
+                    "7b_same_tenant_audit_events_with_manual_guc": same_tenant_audit_7b,
+                    "7b_same_tenant_security_auth_events_with_manual_guc": same_tenant_sec_audit_7b,
+                    "7b_same_tenant_memberships_with_manual_guc": same_tenant_memberships_7b,
+                    "7b_forged_org_b_cases": forged_org_b_cases,
+                    "7b_forged_org_b_audit": forged_org_b_audit,
+                    "7b_forged_org_b_memberships": forged_org_b_memberships,
+                    "7b_sess_a_forged_b_cases": sess_a_forged_b_cases,
+                    "7b_sess_a_forged_b_docs": sess_a_forged_b_docs,
+                    "7b_sess_a_forged_b_audit": sess_a_forged_b_audit,
+                    "7b_sess_a_forged_b_sec": sess_a_forged_b_sec,
+                    "7b_forged_user_only_memberships": forged_user_only_memberships,
+                    "7b_cross_user_memberships_in_org_b": cross_user_memberships_in_org_b,
                 },
                 "sqlstate": {
+                    "7c_sessionless_insert": insert_probe_no_sess["sqlstate"],
                     "7c_cross_tenant_insert": insert_probe["sqlstate"],
                     "7d_cross_tenant_audit_append": forged_definer_res["sqlstate"],
                 },
                 "expected_message": {
+                    "7c_sessionless_insert": insert_probe_no_sess["expected_message"],
                     "7c_cross_tenant_insert": insert_probe["expected_message"],
                     "7d_cross_tenant_audit_append": forged_definer_res["expected_message"],
                 },
                 "actual_message": {
+                    "7c_sessionless_insert": insert_probe_no_sess["actual_message"],
                     "7c_cross_tenant_insert": insert_probe["actual_message"],
                     "7d_cross_tenant_audit_append": forged_definer_res["actual_message"],
                 },
                 "controls": forged_controls,
                 "evidence": (
                     f"7A blocked read (0 rows) when session lookup failed and GUC remained empty; "
-                    f"7B observed documented architectural limitation where manual app.current_organization_id "
-                    f"GUC on a direct jyxia_app connection returned {same_tenant_cases_7b} same-tenant "
-                    f"document_cases rows while auth_sessions and external_identities returned 0 rows; "
-                    f"7C blocked cross-tenant INSERT with SQLSTATE {insert_probe['sqlstate']}; "
+                    f"7B blocked sessionless manual Org A/B GUC reads (0 rows across operational, audit, membership, and identity tables) "
+                    f"and blocked Org A session with manual Org B GUC (0 rows) plus forged app.current_user_id membership reads (0 rows); "
+                    f"7C blocked sessionless and cross-tenant INSERT with SQLSTATE {insert_probe_no_sess['sqlstate']}/{insert_probe['sqlstate']}; "
                     f"7D blocked cross-tenant audit append with SQLSTATE {forged_definer_res['sqlstate']}."
                 ),
             }
 
-            all_passed = (
-                scenarios_map["valid_session_correct_context"]["status"] == "passed"
-                and scenarios_map["revoked_by_logout"]["status"] == "passed"
-                and scenarios_map["revoked_by_rotation"]["status"] == "passed"
-                and scenarios_map["nonexistent_session"]["status"] == "passed"
-                and scenarios_map["invalid_hash"]["status"] == "passed"
-                and scenarios_map["unauthorized_organization"]["status"] == "passed"
-                and scenarios_map["forged_tenant_context"]["status"]
-                == "passed_with_documented_limitation"
+            all_passed = all(
+                scenarios_map[name]["status"] == "passed"
+                for name in _REQUIRED_RLS_SCENARIO_NAMES
             )
             revoked_session_rls_blocked = all_passed
             rls_proof_matrix = {
-                "status": "passed_with_documented_limitation" if all_passed else "failed",
+                "status": "passed" if all_passed else "failed",
                 "backend": "postgresql",
                 "current_user": pg_current_user,
                 "force_rls_validated": True,
@@ -3696,7 +3942,7 @@ def _assert_database_audit_verification(
                 f"Matrix: {json.dumps(matrix, ensure_ascii=False)}"
             )
         if (
-            matrix.get("status") != "passed_with_documented_limitation"
+            matrix.get("status") != "passed"
             or matrix.get("backend") != "postgresql"
             or matrix.get("current_user") != "jyxia_app"
             or matrix.get("force_rls_validated") is not True
@@ -3713,11 +3959,7 @@ def _assert_database_audit_verification(
                     f"Missing required PostgreSQL RLS scenario '{req_name}' in matrix."
                 )
             sc = scenarios[req_name]
-            expected_st = (
-                "passed_with_documented_limitation"
-                if req_name == "forged_tenant_context"
-                else "passed"
-            )
+            expected_st = "passed"
             if sc.get("status") != expected_st:
                 raise RuntimeError(
                     f"PostgreSQL RLS scenario '{req_name}' did not pass "
@@ -3732,7 +3974,10 @@ def _assert_database_audit_verification(
             raise RuntimeError("PostgreSQL RLS proof matrix missing 'forged_tenant_controls'.")
         expected_controls = {
             "session_gate_without_guc_blocked": "passed",
-            "same_tenant_read_with_forged_guc": "documented_limitation",
+            "same_tenant_read_with_forged_guc": "passed",
+            "cross_tenant_read_with_forged_guc_blocked": "passed",
+            "valid_session_forged_cross_org_guc_blocked": "passed",
+            "forged_user_membership_blocked": "passed",
             "cross_tenant_write_blocked": "passed",
             "unauthorized_audit_append_blocked": "passed",
         }
@@ -4283,6 +4528,8 @@ def main() -> None:
         )
 
         app_engine = create_db_engine(app_db_url)
+        auth_db_url = os.environ.get("JYXIA_AUTH_DATABASE_URL", "").strip()
+        auth_engine: Engine | None = create_db_engine(auth_db_url) if auth_db_url else None
         bootstrap_engine: Engine | None = None
         worker_proc: Any | None = None
         worker_log_fh: TextIO | None = None
@@ -4442,6 +4689,7 @@ def main() -> None:
             app = create_app(
                 settings,
                 engine=app_engine,
+                auth_engine=auth_engine,
                 storage=storage,
                 oidc_adapter=oidc_adapter,
             )
@@ -4576,6 +4824,8 @@ def main() -> None:
                 with contextlib.suppress(Exception):
                     bootstrap_engine.dispose()
             with contextlib.suppress(Exception):
+                if auth_engine is not None:
+                    auth_engine.dispose()
                 app_engine.dispose()
 
             if report_payload:

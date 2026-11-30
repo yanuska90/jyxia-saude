@@ -7,29 +7,47 @@ permissions:
 jobs:
   synthetic-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
+      - name: Provisionar Chrome headless para E2E da demonstracao publica e laboratorio
+        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
       - name: Nucleo documental, laboratorio, benchmark, PDF.js e testes historicos
         run: node --test tests/frontend/test_documental.mjs tests/frontend/test_documental_pdfjs.mjs tests/frontend/test_lab_and_benchmark.mjs tests/frontend/test_institutional_ui.mjs tests/legacy/test_security.cjs tests/legacy/test_synthetic_import.cjs
       - name: Integracao historica com identidades sinteticas
         run: python3 -m unittest discover -s tests/legacy -v
-      - name: Higiene basica da publicacao e coerencia de dependencias
+      - name: Verificar hashes SHA-256 do PDF.js vendored, higiene da publicacao e coerencia de dependencias
         run: |
+          python3 -c "
+          import hashlib
+          from pathlib import Path
+          expected = {
+              'frontend/public/vendor/pdf.min.mjs': '3A88402882CFA3E7E72C2C9B5149F52F0F88BAF1C5B62AA11A41ABDBC2072440',
+              'frontend/public/vendor/pdf.worker.min.mjs': '1E64C8240E54735EC5913B37ACD5134747799CB8C6BB3777C70ADBC01232D2AA',
+          }
+          for rel, sha in expected.items():
+              actual = hashlib.sha256(Path(rel).read_bytes()).hexdigest().upper()
+              assert actual == sha, f'{rel}: {actual} != {sha}'
+          print('PDFJS_VENDOR_SHA256_OK')
+          "
           python3 tools/check_publication.py
           python3 tools/sync_backend_deps.py --check
+      - name: Validar pacote GitHub Pages e executar E2E headless da demonstracao publica e laboratorio
+        run: |
+          python3 tools/verify_pages_package.py
+          node tests/e2e/test_documental_e2e.mjs
 
   backend-checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
@@ -45,51 +63,75 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
-      - name: Verificar fonte unica de dependencias, lint Ruff e auditar vulnerabilidades
+      - name: Configurar Node.js 24 antes do provisionamento de segredos
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+      - name: Provisionar Chrome headless no runner CI antes de segredos efemeros
+        uses: browser-actions/setup-chrome@c785b87e244131f27c9f19c1a33e2ead956ab7ce # v1
+      - name: Verificar fonte unica de dependencias, lint Ruff, checagem mypy e auditar vulnerabilidades
         run: |
           python3 tools/sync_backend_deps.py --check
           python3 -m venv /tmp/jyxia-ci-venv
           /tmp/jyxia-ci-venv/bin/pip install --no-cache-dir -r backend/requirements-dev.txt
           /tmp/jyxia-ci-venv/bin/ruff check --config backend/pyproject.toml backend tests/backend tools
+          /tmp/jyxia-ci-venv/bin/mypy --config-file backend/pyproject.toml \
+            backend/app/core/config.py \
+            backend/app/core/constants.py \
+            backend/app/core/logging.py \
+            backend/app/core/multipart.py \
+            backend/app/core/oidc.py \
+            backend/app/core/rate_limit.py \
+            backend/app/core/rbac.py \
+            backend/app/core/session_crypto.py \
+            backend/app/services/consistency_engine.py \
+            backend/app/services/pdf_extraction.py \
+            backend/app/services/pdf_extraction_subprocess.py \
+            backend/app/services/storage.py
           /tmp/jyxia-ci-venv/bin/pip-audit
-      - name: Inicializar roles restritas jyxia_app e jyxia_worker no PostgreSQL 16 e verificar migracoes Alembic
+      - name: Inicializar roles restritas jyxia_app, jyxia_auth e jyxia_worker no PostgreSQL 16 e verificar migracoes Alembic
+        id: db_setup
         env:
-          JYXIA_APP_PW: jyxia_ci_app_ephemeral_pw
-          JYXIA_WORKER_PW: jyxia_ci_worker_ephemeral_pw
           JYXIA_MIGRATION_DATABASE_URL: postgresql+psycopg://jyxia:jyxia_ci_ephemeral_pw@127.0.0.1:5432/jyxia_test
         run: |
-          echo "::add-mask::$JYXIA_APP_PW"
-          echo "::add-mask::$JYXIA_WORKER_PW"
-          /tmp/jyxia-ci-venv/bin/python -c "
+          APP_PW="CiApp_$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          AUTH_PW="CiAuth_$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          WORKER_PW="CiWorker_$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          echo "::add-mask::$APP_PW"
+          echo "::add-mask::$AUTH_PW"
+          echo "::add-mask::$WORKER_PW"
+          JYXIA_APP_PW="$APP_PW" JYXIA_AUTH_PW="$AUTH_PW" JYXIA_WORKER_PW="$WORKER_PW" /tmp/jyxia-ci-venv/bin/python -c "
           import os, psycopg
+          from psycopg import sql
           with psycopg.connect(os.environ['JYXIA_MIGRATION_DATABASE_URL'].replace('+psycopg', ''), autocommit=True) as conn:
               with conn.cursor() as cur:
-                  cur.execute(\"\"\"
-                  DO \$\$
-                  BEGIN
-                      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'jyxia_app') THEN
-                          CREATE ROLE jyxia_app LOGIN PASSWORD 'jyxia_ci_app_ephemeral_pw'
-                              NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
-                      END IF;
-                      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'jyxia_worker') THEN
-                          CREATE ROLE jyxia_worker LOGIN PASSWORD 'jyxia_ci_worker_ephemeral_pw'
-                              NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
-                      END IF;
-                  END \$\$;
-                  REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-                  GRANT USAGE ON SCHEMA public TO jyxia_app;
-                  GRANT CONNECT ON DATABASE jyxia_test TO jyxia_app;
-                  GRANT USAGE ON SCHEMA public TO jyxia_worker;
-                  GRANT CONNECT ON DATABASE jyxia_test TO jyxia_worker;
-                  \"\"\")
+                  for role_name, env_key in (
+                      ('jyxia_app', 'JYXIA_APP_PW'),
+                      ('jyxia_auth', 'JYXIA_AUTH_PW'),
+                      ('jyxia_worker', 'JYXIA_WORKER_PW'),
+                  ):
+                      cur.execute('SELECT 1 FROM pg_roles WHERE rolname = %s', (role_name,))
+                      if cur.fetchone() is None:
+                          cur.execute(
+                              sql.SQL(
+                                  'CREATE ROLE {} LOGIN PASSWORD {} '
+                                  'NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS'
+                              ).format(sql.Identifier(role_name), sql.Literal(os.environ[env_key]))
+                          )
+                      cur.execute(sql.SQL('GRANT USAGE ON SCHEMA public TO {}').format(sql.Identifier(role_name)))
+                      cur.execute(sql.SQL('GRANT CONNECT ON DATABASE jyxia_test TO {}').format(sql.Identifier(role_name)))
+                  cur.execute('REVOKE CREATE ON SCHEMA public FROM PUBLIC')
           "
           /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini upgrade head
+          /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini downgrade 20261129_0012
+          /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini downgrade 20261129_0011
+          /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini downgrade 20261125_0010
           /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini downgrade 20261122_0009
           /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini downgrade 20261122_0008
           /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini downgrade 20261122_0007
@@ -101,12 +143,20 @@ jobs:
           /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini downgrade 20261120_0001
           /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini downgrade base
           /tmp/jyxia-ci-venv/bin/alembic -c backend/alembic.ini upgrade head
-      - name: Iniciar Keycloak 26.8.2 e provisionar realm jyxia-dev + TOTP efemero
+          APP_URL="postgresql+psycopg://jyxia_app:${APP_PW}@127.0.0.1:5432/jyxia_test"
+          AUTH_URL="postgresql+psycopg://jyxia_auth:${AUTH_PW}@127.0.0.1:5432/jyxia_test"
+          WORKER_URL="postgresql+psycopg://jyxia_worker:${WORKER_PW}@127.0.0.1:5432/jyxia_test"
+          echo "::add-mask::$APP_URL"
+          echo "::add-mask::$AUTH_URL"
+          echo "::add-mask::$WORKER_URL"
+          echo "app_db_url=$APP_URL" >> "$GITHUB_OUTPUT"
+          echo "auth_db_url=$AUTH_URL" >> "$GITHUB_OUTPUT"
+          echo "worker_db_url=$WORKER_URL" >> "$GITHUB_OUTPUT"
+      - name: Iniciar Keycloak 26.8.2 e provisionar realm jyxia-dev + TOTP efemero (escopo isolado em GITHUB_OUTPUT)
+        id: kc_setup
         run: |
           KC_PW="CiKcAdmin_$(python3 -c 'import secrets; print(secrets.token_hex(12))')"
           echo "::add-mask::$KC_PW"
-          echo "KC_BOOTSTRAP_ADMIN_USERNAME=jyxia_ci_admin" >> "$GITHUB_ENV"
-          echo "KC_BOOTSTRAP_ADMIN_PASSWORD=$KC_PW" >> "$GITHUB_ENV"
           docker run -d --name jyxia-keycloak-ci \
             -p 127.0.0.1:8080:8080 \
             -p 127.0.0.1:9000:9000 \
@@ -117,8 +167,8 @@ jobs:
             -e KC_HOSTNAME_STRICT=false \
             -v "$GITHUB_WORKSPACE/backend/keycloak/jyxia-dev-realm.json:/opt/keycloak/data/import/jyxia-dev-realm.json:ro" \
             quay.io/keycloak/keycloak:26.8.2 start-dev --import-realm
-          export KC_BOOTSTRAP_ADMIN_USERNAME=jyxia_ci_admin
-          export KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PW"
+          KC_BOOTSTRAP_ADMIN_USERNAME=jyxia_ci_admin \
+          KC_BOOTSTRAP_ADMIN_PASSWORD="$KC_PW" \
           /tmp/jyxia-ci-venv/bin/python tools/ci_setup_keycloak_e2e.py || {
             docker logs jyxia-keycloak-ci | tail -n 80 || true
             exit 1
@@ -126,8 +176,21 @@ jobs:
       - name: Executar suite Pytest completa (PostgreSQL 16 RLS + Keycloak 26.8.2 MFA E2E, zero skips)
         env:
           JYXIA_TEST_MIGRATION_DATABASE_URL: postgresql+psycopg://jyxia:jyxia_ci_ephemeral_pw@127.0.0.1:5432/jyxia_test
-          JYXIA_TEST_APP_DATABASE_URL: postgresql+psycopg://jyxia_app:jyxia_ci_app_ephemeral_pw@127.0.0.1:5432/jyxia_test
-          JYXIA_TEST_WORKER_DATABASE_URL: postgresql+psycopg://jyxia_worker:jyxia_ci_worker_ephemeral_pw@127.0.0.1:5432/jyxia_test
+          JYXIA_TEST_APP_DATABASE_URL: ${{ steps.db_setup.outputs.app_db_url }}
+          JYXIA_TEST_AUTH_DATABASE_URL: ${{ steps.db_setup.outputs.auth_db_url }}
+          JYXIA_TEST_WORKER_DATABASE_URL: ${{ steps.db_setup.outputs.worker_db_url }}
+          JYXIA_KEYCLOAK_E2E_URL: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_E2E_URL }}
+          JYXIA_KEYCLOAK_CLIENT_ID: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_CLIENT_ID }}
+          JYXIA_KEYCLOAK_CLIENT_SECRET: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_CLIENT_SECRET }}
+          JYXIA_KEYCLOAK_MFA_USER_SUB: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_MFA_USER_SUB }}
+          JYXIA_KEYCLOAK_MFA_USERNAME: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_MFA_USERNAME }}
+          JYXIA_KEYCLOAK_MFA_PASSWORD: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_MFA_PASSWORD }}
+          JYXIA_KEYCLOAK_MFA_TOTP_SECRET: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_MFA_TOTP_SECRET }}
+          JYXIA_KEYCLOAK_UNBOUND_USERNAME: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_UNBOUND_USERNAME }}
+          JYXIA_KEYCLOAK_UNBOUND_PASSWORD: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_UNBOUND_PASSWORD }}
+          JYXIA_KEYCLOAK_UNBOUND_TOTP_SECRET: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_UNBOUND_TOTP_SECRET }}
+          JYXIA_KEYCLOAK_PWD_ONLY_CLIENT_ID: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_PWD_ONLY_CLIENT_ID }}
+          JYXIA_KEYCLOAK_PWD_ONLY_CLIENT_SECRET: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_PWD_ONLY_CLIENT_SECRET }}
         run: |
           set -o pipefail
           if ! /tmp/jyxia-ci-venv/bin/python -u -m pytest tests/backend -v -rs 2>&1 | tee /tmp/pytest_ci.log; then
@@ -149,20 +212,22 @@ jobs:
             echo "ERROR: Unexpected skipped test in PostgreSQL/Keycloak CI verification."
             exit 1
           fi
-      - name: Configurar Node.js 24 e Chrome para E2E institucional headless
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Provisionar Chrome headless no runner CI
-        uses: browser-actions/setup-chrome@v1
       - name: Executar E2E institucional headless (FastAPI + Worker subprocesso + PostgreSQL 16 RLS + Keycloak 26.8.2 OIDC MFA + PDF.js via CDP)
         env:
           JYXIA_PYTHON_BIN: /tmp/jyxia-ci-venv/bin/python
           JYXIA_E2E_REQUIRE_POSTGRES: "1"
           JYXIA_E2E_REQUIRE_KEYCLOAK: "1"
-          JYXIA_DATABASE_URL: postgresql+psycopg://jyxia_app:jyxia_ci_app_ephemeral_pw@127.0.0.1:5432/jyxia_test
-          JYXIA_WORKER_DATABASE_URL: postgresql+psycopg://jyxia_worker:jyxia_ci_worker_ephemeral_pw@127.0.0.1:5432/jyxia_test
+          JYXIA_DATABASE_URL: ${{ steps.db_setup.outputs.app_db_url }}
+          JYXIA_AUTH_DATABASE_URL: ${{ steps.db_setup.outputs.auth_db_url }}
+          JYXIA_WORKER_DATABASE_URL: ${{ steps.db_setup.outputs.worker_db_url }}
           JYXIA_MIGRATION_DATABASE_URL: postgresql+psycopg://jyxia:jyxia_ci_ephemeral_pw@127.0.0.1:5432/jyxia_test
+          JYXIA_KEYCLOAK_E2E_URL: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_E2E_URL }}
+          JYXIA_KEYCLOAK_CLIENT_ID: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_CLIENT_ID }}
+          JYXIA_KEYCLOAK_CLIENT_SECRET: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_CLIENT_SECRET }}
+          JYXIA_KEYCLOAK_MFA_USER_SUB: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_MFA_USER_SUB }}
+          JYXIA_KEYCLOAK_MFA_USERNAME: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_MFA_USERNAME }}
+          JYXIA_KEYCLOAK_MFA_PASSWORD: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_MFA_PASSWORD }}
+          JYXIA_KEYCLOAK_MFA_TOTP_SECRET: ${{ steps.kc_setup.outputs.JYXIA_KEYCLOAK_MFA_TOTP_SECRET }}
           JYXIA_E2E_REPORT_FILE: /tmp/jyxia_inst_e2e_report.json
         run: |
           set -o pipefail
@@ -180,10 +245,13 @@ jobs:
       - name: Parar container Keycloak efemero
         if: always()
         run: docker rm -f jyxia-keycloak-ci || true
-      - name: Construir imagem Docker institucional e validar assets/rotas em container descartavel
+      - name: Construir imagens Docker (institucional e documental) e validar isolamento/rotas
         run: |
+          docker build -f Dockerfile.documental -t jyxia-documental:ci .
           docker build -f backend/Dockerfile -t jyxia-institutional:ci .
           docker run --rm --entrypoint sh jyxia-institutional:ci -eu -c '
+            test "$(id -u)" = "10001" || { echo "EXPECTED_UID_10001"; exit 1; }
+            test ! -w /app/backend/app/main.py || { echo "APP_CODE_SHOULD_BE_READONLY"; exit 1; }
             for req in \
               /app/frontend/institutional/index.html \
               /app/frontend/institutional/institutional.css \
@@ -207,12 +275,12 @@ jobs:
               /app/.git; do
               test ! -e "$forbidden" || { echo "FORBIDDEN_PATH_PRESENT: $forbidden"; exit 1; }
             done
-            echo "DOCKER_IMAGE_FILES_AND_ISOLATION_OK: 8/8 required present, 9/9 forbidden absent"
+            echo "DOCKER_IMAGE_FILES_AND_ISOLATION_OK: uid=10001, ro-app, 8/8 required present, 9/9 forbidden absent"
           '
           docker run --rm --entrypoint python -e JYXIA_ENV=test jyxia-institutional:ci -c '
           import subprocess, time, urllib.error, urllib.request
           proc = subprocess.Popen(
-              ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"],
+              ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000", "--no-access-log"],
               cwd="/app/backend",
               stdout=subprocess.PIPE,
               stderr=subprocess.STDOUT,
@@ -272,6 +340,6 @@ jobs:
               except Exception:
                   proc.kill()
           '
-      - name: Remover imagem Docker temporaria de CI
+      - name: Remover imagens Docker temporarias de CI
         if: always()
-        run: docker rmi -f jyxia-institutional:ci || true
+        run: docker rmi -f jyxia-institutional:ci jyxia-documental:ci || true

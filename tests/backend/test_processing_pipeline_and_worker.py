@@ -7,7 +7,6 @@ from datetime import timedelta
 from pathlib import Path
 import random
 import threading
-import time
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -475,8 +474,8 @@ def test_transient_failure_backoff_retry_recovery_and_max_attempts_exhaustion(
         env="test",
         database_url=_render_url(app_engine),
         storage_root=env["storage_root"].as_posix(),
-        worker_retry_backoff_min_seconds=0.8,
-        worker_retry_backoff_max_seconds=2.0,
+        worker_retry_backoff_min_seconds=5.0,
+        worker_retry_backoff_max_seconds=10.0,
         worker_retry_jitter_ratio=0.05,
     )
 
@@ -516,7 +515,24 @@ def test_transient_failure_backoff_retry_recovery_and_max_attempts_exhaustion(
     immediate = w_down.process_one_cycle(max_jobs=10)
     assert immediate.claimed == 0
 
-    time.sleep(0.95)
+    # Fast-forward backoff window deterministically so the test never flakes under slow disk I/O
+    owner_db = create_session_factory(migrated_engine)()
+    try:
+        apply_pg_rls_context(owner_db, organization_id=org_a_id)
+        owner_db.execute(
+            text(
+                "UPDATE processing_runs SET available_at = :past_ts "
+                "WHERE id IN (:r1, :r2)"
+            ),
+            {
+                "past_ts": utc_now() - timedelta(seconds=1),
+                "r1": run_recover_id,
+                "r2": run_exhaust_id,
+            },
+        )
+        owner_db.commit()
+    finally:
+        owner_db.close()
 
     # Attempt 2: keep run_exhaust failing transiently so it hits max_attempts=2 -> FAILED,
     # while run_recover succeeds once storage is back.
@@ -1120,7 +1136,7 @@ def test_worker_cli_once_graceful_shutdown_and_concurrent_workers(
         worker_id="cli-once-worker",
         worker_poll_interval_seconds=0.05,
     )
-    monkeypatch.setattr(worker_cli, "load_settings", lambda strict_database=False: cli_settings)
+    monkeypatch.setattr(worker_cli, "load_worker_settings", lambda: cli_settings)
     assert worker_cli.main(["--once"]) == 0
 
     with TestClient(app) as client:
