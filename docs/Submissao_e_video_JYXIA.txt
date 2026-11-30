@@ -1,48 +1,55 @@
-JYXIA — materiais de submissão — versão 3.2.0 (revisão 20/11/2026)
+JYXIA — materiais de submissão — revisão 30/11/2026 (Demo Pública v3.2.0 + Protótipo Institucional v0.2.0)
 
 NOME DO PROJETO
-JYXIA — Inteligência Documental em Saúde (Clinical Document Intelligence)
+JYXIA
 
-RESUMO EM UMA FRASE
-A JYXIA organiza documentos externos de saúde para conferência administrativa prévia a procedimentos, ligando cada informação extraída à sua origem na página e diferenciando compatibilidade, não aplicabilidade explícita, abstenção por dados ausentes e bloqueios sob revisão humana.
+FRASE DE APRESENTAÇÃO RECOMENDADA
+Conferência documental pré-operatória com origem clicável na página do PDF, cruzamento determinístico em quatro eixos e revisão humana obrigatória.
 
-DESCRIÇÃO FIEL AO ESTADO ATUAL (VERSÃO 3.2.0)
-A JYXIA desenvolve uma camada de apoio administrativo à conferência documental em saúde, complementar ao prontuário eletrônico (PEP). Na demonstração funcional pública atual (Modalidade A, v3.2.0), o usuário testa no navegador um fluxo completo sobre 9 cenários e 18 arquivos sintéticos verificados por SHA-256: o Mozilla PDF.js 6.5.438 extrai texto de PDFs e calcula dinamicamente as coordenadas [x, y, w, h] na página; regras determinísticas estruturam 11 campos textuais prefixados (incluindo código e sistema de código declarado) e identificam o marcador textual literal MARCA FICTICIA — explicitando que se trata de marcador sintético e NÃO de reconhecimento visual nem autenticação de assinatura, mantendo a observação visual humana como ação independente em termos.
+DESCRIÇÃO FIEL AO ESTADO ATUAL (30/11/2026)
+A JYXIA é uma camada de Clinical Document Intelligence, iniciando por Preoperative Document Readiness, complementar ao Prontuário Eletrônico do Paciente (PEP). Projetada para equipes de navegação cirúrgica e administração pré-operatória, a solução organiza documentos externos recebidos antes de procedimentos eletivos, extrai campos de forma determinística vinculando cada informação à sua coordenada original [x, y, w, h] na página ("Ver fonte"), compara a consistência cruzada em quatro eixos (Identidade, Procedimento/Código, Lateralidade e Temporalidade/Versões), abstém-se explicitamente quando faltam dados ou camada textual (sem OCR nem IA generativa) e exige revisão humana administrativa obrigatória (administrative_only=true, clinical_approval=false).
 
-Os quatro eixos determinísticos (Identidade cadastral, Procedimento informado, Lateralidade e Temporalidade/Versões) usam seis estados explícitos (ok, conflito, abstencao, nao_avaliado, nao_aplicavel, pendente) e cinco estados gerais (pendente, bloqueado, abstencao, conferida_com_escopo_limitado, conferida). O Cenário 1 histórico (que omite procedimento e lateralidade) agora entra corretamente em abstenção em vez de declarar conferência integral, enquanto o novo Cenário 9 avalia os quatro eixos completos. Há ainda separação explícita entre a demo pública (whitelist SHA-256) e um laboratório experimental restrito a localhost (Modalidade B, fora do GitHub Pages) com aliases explícitos e benchmark sintético separado (8 casos), além de exportação JSON/CSV protegida contra fórmulas e histórico em memória encadeado por SHA-256. Não há OCR de imagens, IA generativa, banco persistente, autenticação institucional nem validação clínica/comercial realizados até esta data.
+O repositório organiza o projeto em três modalidades claramente separadas, todas usando dados 100% sintéticos:
+- Modalidade A (Demonstração Pública Estática v3.2.0): roda 100% no navegador com Mozilla PDF.js 6.5.438 local, catálogo SHA-256 fechado de 18 exemplos sintéticos, 9 cenários (incluindo conflito OD × OE, abstenção sem OCR e fluxo completo nos 4 eixos), observação visual humana separada do marcador textual sintético MARCA FICTICIA, resumo de pendências, exportação JSON/CSV segura contra fórmulas e cadeia SHA-256 em memória.
+- Modalidade B (Laboratório Experimental Local, restrito a localhost e fora do GitHub Pages): extração geométrica com aliases explícitos e benchmark sintético separado de 8 casos.
+- Modalidade C (Protótipo Institucional Multi-Tenant v0.2.0 — em evolução, não pronto para produção hospitalar): backend FastAPI, PostgreSQL 16 com separação de papéis e Row-Level Security vinculado à sessão, autenticação BFF OIDC/PKCE/MFA com Keycloak 26.8.2, worker assíncrono com extração PDF em subprocesso isolado (pdfminer.six), revisão humana append-only e interface /institutional/.
 
-TRILHA PRETENDIDA
-Saúde & bem-estar (conferir enquadramento final e elegibilidade no regulamento vigente).
+Limitações explícitas: não substitui MV/Tasy/PEP, não realiza diagnóstico, prescrição ou liberação clínica, não possui OCR, IA generativa, storage S3/KMS, WORM externo, antivírus/CDR, conectores FHIR/RNDS/TISS ativos, pentest independente nem validação clínica ou pesquisa empírica em campo com dados reais.
+
+TRILHA DEFINIDA
+Saúde & bem-estar
 
 LINKS PÚBLICOS
 Repositório: https://github.com/yanuska90/jyxia-saude
-Site público: https://yanuska90.github.io/jyxia-saude/
-Demo funcional: https://yanuska90.github.io/jyxia-saude/demo.html
-Vídeo: pendente de gravação e publicação por Yanuska e João (nenhuma URL inventada).
+Site público (branch main atual): https://yanuska90.github.io/jyxia-saude/frontend/public/index.html
+Demo funcional (branch main atual): https://yanuska90.github.io/jyxia-saude/frontend/public/demo.html
+(Nota: caso Settings -> Pages -> Source no GitHub seja alterado para "GitHub Actions", a raiz https://yanuska90.github.io/jyxia-saude/ e /demo.html passam a servir diretamente o pacote seletivo de frontend/public/.)
+Vídeo (até 3 minutos, sem login): pendente de gravação e publicação por Yanuska e João (nenhuma URL inventada).
 
-ROTEIRO DE VÍDEO — META ATÉ 2 MINUTOS E 45 SEGUNDOS (LIMITE MÁXIMO DO REGULAMENTO: 3 MINUTOS)
+ROTEIRO DE VÍDEO — META ATÉ 2 MINUTOS E 55 SEGUNDOS (LIMITE MÁXIMO DO REGULAMENTO: 3 MINUTOS)
 
-[0:00–0:35 — Yanuska em câmera]
-“Eu sou a Yanuska. A ideia da JYXIA surgiu há cerca de seis anos, durante meu tratamento de câncer: exames ficavam separados entre serviços e eu precisava repetir minha história a cada atendimento, além de ter recebido um medicamento ao qual tinha alergia. Isso mostrou na prática o quanto informações organizadas e conferíveis importam.”
+[0:00–0:20 — Problema]
+Apresentar a fragmentação e o risco operacional na conferência manual de documentos externos antes de procedimentos eletivos (solicitação, laudos, avaliação, termo) — e a origem pessoal da ideia na jornada da Yanuska, sem prometer prontuário nacional ou diagnóstico por IA.
 
-[0:35–0:55 — João em câmera]
-“Conheci a Yanuska na faculdade e hoje dividimos a construção da JYXIA. Em vez de prometer um prontuário nacional ou diagnóstico por IA, escolhemos começar por um problema delimitado e honesto: conferir documentos recebidos antes de procedimentos eletivos com supervisão humana e fonte visível.”
+[0:20–0:45 — Solução]
+Apresentar a JYXIA como camada complementar ao PEP focada em Preoperative Document Readiness para equipes de navegação cirúrgica e administração pré-operatória, com evidência clicável na página, abstenção honesta e revisão humana obrigatória.
 
-[0:55–1:50 — Demonstração real da v3.2.0 na tela, narrada pelos dois]
-Ações sugeridas na tela real HTTPS (sem cortes enganosos):
-1) Carregar Cenário 8 ("8 · Lateralidade divergente (OD × OE)"): mostrar o estado BLOQUEADO e clicar em "Ver fonte" de Lateralidade para destacar o trecho exato calculado pelo PDF.js; abrir brevemente o Resumo Administrativo de pendências.
-2) Mostrar Cenário 1 ("1 · Conjunto parcial histórico"): comprovar honestidade técnica ao terminar em ABSTENÇÃO porque procedimento e lateralidade estão ausentes, e Cenário 6 ("6 · Imagem sem texto extraível") sem OCR nem análise visual de assinatura.
-3) Mostrar Cenário 9 ("9 · Conjunto completo (4 eixos avaliados)"): revisar os 4 documentos com sistema de código e observação visual humana separada do marcador literal MARCA FICTICIA, chegando ao estado administrativo "Documentação conferida" e exportando JSON/CSV.
-Fala de apoio: “Nesta demo pública, usamos 18 exemplos sintéticos validados por SHA-256 no navegador. Quando falta dado obrigatório, o sistema se abstém em vez de dar falso positivo; quando há divergência crítica de identidade, procedimento ou lateralidade, bloqueia o avanço; e detecção de marcador textual nunca se passa por autenticação de assinatura.”
+[0:45–1:45 — Demonstração funcionando (Modalidade A, 100% sintética)]
+1) Cenário 8 ("8 · Lateralidade divergente (OD × OE)"): mostrar BLOQUEIO no eixo Lateralidade, clicar em "Ver fonte" para destacar OD/OE sobre o PDF original via PDF.js e abrir o Resumo Administrativo de pendências.
+2) Cenário 1 ("1 · Conjunto parcial histórico") ou Cenário 6 ("6 · Imagem sem texto extraível"): comprovar ABSTENÇÃO honesta sem inventar dados nem simular OCR.
+3) Cenário 9 ("9 · Conjunto completo (4 eixos avaliados)"): revisar os 4 documentos com observação visual humana separada de MARCA FICTICIA, avançar para "Documentação conferida (regras do exemplo)" e mostrar verificação da cadeia local + exportação JSON/CSV.
 
-[1:50–2:20 — João, com foco em validação, arquitetura e testes]
-“A demonstração pública v3.2.0 é publicada estritamente por whitelist de 31 arquivos em frontend/public/, separada do laboratório local e da fundação institucional do backend. Reunimos testes automatizados de núcleo e PDF.js, E2E em navegador entre 320 e 1280 pixels, testes legados isolados e a suíte institucional de backend cobrindo migrações Alembic, modelos relacionais e isolamento multi-tenant.”
+[1:45–2:20 — Diferencial técnico]
+Detalhar os 4 eixos determinísticos, a taxonomia explícita de estados (ok, conflito, abstencao, nao_avaliado, nao_aplicavel, pendente), o vínculo espacial [x, y, w, h] na página original e a revisão humana obrigatória (administrative_only=true, clinical_approval=false).
 
-[2:20–2:45 — Ambos em câmera]
-“Nosso próximo passo imediato é ir a campo com roteiro neutro entrevistar equipes de pré-operatório e autorização em hospitais e clínicas para medir onde há mais retrabalho e decidir o caminho com base em evidências antes de construir infraestrutura pesada.”
+[2:20–2:45 — Arquitetura e impacto]
+Apresentar brevemente a separação das Modalidades A (demo pública estática), B (laboratório local + benchmark sintético) e C (protótipo institucional FastAPI + PostgreSQL 16 RLS + Keycloak OIDC/MFA + worker isolado), destacando que o ganho operacional ainda será validado em campo.
+
+[2:45–3:00 — Encerramento]
+Fechar conectando o impacto esperado na organização e segurança administrativa pré-operatória ao compromisso ético e transparente da JYXIA.
 
 CHECKLIST PRÉ-ENVIO (AÇÃO HUMANA OBRIGATÓRIA)
-1. Conferir elegibilidade integral do histórico do repositório e da equipe na seção aplicável de https://hackbrasil.com/regulamento antes do envio (prazo exibido: 30/11/2026 às 23h59).
-2. Gravar vídeo com Yanuska e João respeitando o teto estrito de 3 minutos, usando exclusivamente os dados fictícios da demo.
-3. Testar links do site, demo e repositório em janela anônima sem login (e após eventual merge autorizado para main).
-4. Realizar os aceites formais individualmente no portal oficial do Hack Brasil; atualizar documentos não equivale a submissão enviada.
+1. Publicar na branch main (ou via PR de develop -> main) a versão candidata verificada antes de 30/11/2026 às 23h59 BRT e conferir execução verde no GitHub Actions.
+2. Configurar (se desejado) Settings -> Pages -> Source = "GitHub Actions" e testar os links públicos da demo em janela anônima sem login.
+3. Gravar e publicar vídeo de até 3 minutos sem login usando exclusivamente os exemplos sintéticos da demo.
+4. Preencher o painel oficial em https://hackbrasil.com, revisar links, aceitar o Regulamento e enviar a submissão formalmente antes do prazo.

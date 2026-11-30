@@ -143,13 +143,23 @@ export const CASE_FILTERS = Object.freeze([
 
 export function getAxisStatusMeta(status) {
   let key = String(status || 'pendente').trim().toLowerCase();
-  if (key === 'all_ok' || key === 'ok_with_limited_scope') {
+  if (key === 'limited_scope' || key === 'ok_with_limited_scope') {
+    return {
+      code: 'limited_scope',
+      label: 'Consistente com escopo limitado',
+      badgeText: '✓ OK · ESCOPO LIMITADO',
+      icon: '✓',
+      tone: 'ok',
+      summary: 'Eixos aplicáveis consistentes, com eixo(s) explicitamente fora de escopo ou não aplicáveis.',
+    };
+  }
+  if (key === 'all_ok') {
     key = 'ok';
   } else if (key === 'conflict_detected') {
     key = 'conflito';
-  } else if (key === 'abstention_required') {
+  } else if (key === 'abstained' || key === 'abstention_required') {
     key = 'abstencao';
-  } else if (key === 'pending_evaluation') {
+  } else if (key === 'pending' || key === 'pending_evaluation') {
     key = 'pendente';
   }
   return AXIS_STATUS_META[key] || {
@@ -194,13 +204,30 @@ export function computeDashboardMetrics(cases) {
 
   for (const c of list) {
     const procStatus = String(c.processing_status || 'idle').toLowerCase();
+    const consStatus = String(c.consistency_status || '').toLowerCase();
     const activeVers = Number(c.active_versions_count || 0);
     const reviewedVers = Number(c.reviewed_active_versions_count || 0);
     const reviewCompleted = Boolean(c.human_review_completed);
-    const hasConflict = Boolean(c.has_conflict) || c.readiness_state === 'bloqueado' || c.consistency_status === 'conflito';
-    const hasAbstention = Boolean(c.has_abstention) || c.readiness_state === 'abstencao' || c.consistency_status === 'abstencao';
+    const hasConflict =
+      Boolean(c.has_conflict) ||
+      c.readiness_state === 'bloqueado' ||
+      consStatus === 'conflito' ||
+      consStatus === 'conflict_detected';
+    const hasAbstention =
+      Boolean(c.has_abstention) ||
+      c.readiness_state === 'abstencao' ||
+      consStatus === 'abstencao' ||
+      consStatus === 'abstained' ||
+      consStatus === 'abstention_required';
 
-    if (procStatus === 'in_progress' || procStatus === 'idle' || c.consistency_status === 'not_evaluated' || c.consistency_status === 'pendente') {
+    if (
+      procStatus === 'in_progress' ||
+      procStatus === 'idle' ||
+      consStatus === 'not_evaluated' ||
+      consStatus === 'pendente' ||
+      consStatus === 'pending' ||
+      consStatus === 'pending_evaluation'
+    ) {
       awaitingProcessing += 1;
     }
     if (procStatus === 'completed' || procStatus === 'abstained') {
@@ -257,19 +284,31 @@ export function filterInstitutionalCases(cases, { filterId = 'all', searchQuery 
     }
 
     const procStatus = String(c.processing_status || 'idle').toLowerCase();
+    const consStatus = String(c.consistency_status || '').toLowerCase();
     const activeVers = Number(c.active_versions_count || 0);
     const reviewedVers = Number(c.reviewed_active_versions_count || 0);
     const reviewCompleted = Boolean(c.human_review_completed);
-    const hasConflict = Boolean(c.has_conflict) || c.readiness_state === 'bloqueado' || c.consistency_status === 'conflito';
-    const hasAbstention = Boolean(c.has_abstention) || c.readiness_state === 'abstencao' || c.consistency_status === 'abstencao';
+    const hasConflict =
+      Boolean(c.has_conflict) ||
+      c.readiness_state === 'bloqueado' ||
+      consStatus === 'conflito' ||
+      consStatus === 'conflict_detected';
+    const hasAbstention =
+      Boolean(c.has_abstention) ||
+      c.readiness_state === 'abstencao' ||
+      consStatus === 'abstencao' ||
+      consStatus === 'abstained' ||
+      consStatus === 'abstention_required';
 
     switch (normalizedFilter) {
       case 'awaiting_processing':
         return (
           procStatus === 'in_progress' ||
           procStatus === 'idle' ||
-          c.consistency_status === 'not_evaluated' ||
-          c.consistency_status === 'pendente'
+          consStatus === 'not_evaluated' ||
+          consStatus === 'pendente' ||
+          consStatus === 'pending' ||
+          consStatus === 'pending_evaluation'
         );
       case 'awaiting_review':
         return activeVers > 0 && !reviewCompleted;
@@ -388,8 +427,17 @@ export function buildCasePipelineStages({
     stage4Detail = `Reavaliação dos 4 eixos enfileirada (${activeCompare.status}) aguardando worker.`;
   } else if (latestAssessment) {
     const outcome = String(latestAssessment.automated_axes_outcome || 'pendente').toLowerCase();
-    stage4State = outcome === 'conflito' ? 'failed' : outcome === 'abstencao' ? 'abstained' : 'completed';
-    stage4Detail = `Avaliação #${latestAssessment.assessment_sequence} concluída — desfecho dos eixos: ${outcome.toUpperCase()}.`;
+    const outcomeMeta = getAxisStatusMeta(outcome);
+    if (outcomeMeta.code === 'conflito') {
+      stage4State = 'failed';
+    } else if (outcomeMeta.code === 'abstencao') {
+      stage4State = 'abstained';
+    } else if (outcomeMeta.code === 'pendente') {
+      stage4State = 'pending';
+    } else {
+      stage4State = 'completed';
+    }
+    stage4Detail = `Avaliação #${latestAssessment.assessment_sequence} concluída — desfecho dos eixos: ${outcomeMeta.label} (${outcome.toUpperCase()}).`;
   } else if (compareRuns.some((r) => r.status === 'failed')) {
     stage4State = 'failed';
     stage4Detail = 'Execução de comparação de consistência falhou.';
@@ -518,7 +566,10 @@ export function buildSideBySideFieldComparison(docABundle, docBBundle, assessmen
       const reasonB = metaB.reason_code || metaB.abstention_reason || statusB;
       comparisonNote = `Campo ausente ou com abstenção (Doc A: ${reasonA} | Doc B: ${reasonB}).`;
     } else if (normA !== normB) {
-      if (axisInfo && axisInfo.status === 'ok' && def.axis === 'temporalidade') {
+      if (def.axis === 'complementar') {
+        comparisonOutcome = 'complementary';
+        comparisonNote = `Metadado complementar distinto entre Documento A (${normA}) e Documento B (${normB}); não caracteriza conflito nos 4 eixos.`;
+      } else if (axisInfo && axisInfo.status === 'ok' && def.axis === 'temporalidade') {
         comparisonOutcome = 'convergent_window';
         comparisonNote = axisInfo.justification || 'Datas distintas dentro da janela temporal permitida.';
       } else if (axisInfo && axisInfo.status === 'ok' && def.key === 'procedure') {

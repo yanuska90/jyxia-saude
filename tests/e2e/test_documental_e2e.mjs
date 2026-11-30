@@ -540,6 +540,9 @@ async function main() {
       });
       try {
         await waitForHttp(`http://127.0.0.1:${labPort}/lab/lab-local.html`);
+        const rootRedirectFromLab = await fetch(`http://127.0.0.1:${labPort}/`, { redirect: 'manual' });
+        assert.equal(rootRedirectFromLab.status, 302);
+        assert.equal(rootRedirectFromLab.headers.get('location'), '/lab/lab-local.html');
         const blockedPublicDemoFromLab = await fetch(`http://127.0.0.1:${labPort}/demo.html`);
         assert.equal(blockedPublicDemoFromLab.status, 404);
         await cdp.send('Page.navigate', { url: `http://127.0.0.1:${labPort}/lab/lab-local.html` });
@@ -550,7 +553,11 @@ async function main() {
           nodeId: labInput.nodeId,
           files: [path.join(ROOT_DIR, 'tests', 'benchmark', 'fixtures', 'eval-01-tabular-times-acentos.pdf')],
         });
-        await waitUntil(() => cdp.eval(`!document.getElementById('lab-workspace').hidden && document.getElementById('lab-fields').textContent.includes('Nome completo')`));
+        await waitUntil(() =>
+          cdp.eval(
+            `!document.getElementById('lab-workspace').hidden && document.getElementById('lab-fields').textContent.includes('Nome completo') && document.getElementById('lab-message').textContent.includes('Arquivo processado localmente em memória')`
+          )
+        );
         const labText = await cdp.eval(`document.getElementById('lab-message').textContent`);
         assert(labText.includes('Arquivo processado localmente em memória'), `Mensagem esperada do lab: ${labText}`);
         console.log('E2E_7_MODALIDADE_B_LAB_LOCALHOST_OK');

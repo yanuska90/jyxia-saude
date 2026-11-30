@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -17,6 +18,7 @@ from app.core.constants import (
     OrganizationRole,
 )
 from app.core.oidc import StandardOidcProviderAdapter
+from app.db.base import utc_now
 from app.db.session import create_session_factory
 from app.main import create_app
 from app.models.entities import HumanReview
@@ -129,7 +131,7 @@ def _login_client(
 
 
 def test_human_review_e2e_flow_and_all_mandatory_negative_security_controls(
-    migrated_engine, tmp_path: Path
+    migrated_engine, app_engine, auth_engine, worker_engine, tmp_path: Path
 ) -> None:
     """Verify full upload -> worker extraction -> 4-axis comparison -> human review -> re-assessment
     plus all 10 mandatory negative security cases and append-only immutability.
@@ -233,7 +235,7 @@ def test_human_review_e2e_flow_and_all_mandatory_negative_security_controls(
                     "Paciente: Paciente Sintetico Beta",
                     "Nascimento: 1980-04-10",
                     "Identificador: CPF-SYN-999",
-                    "Emissao: 2026-10-01",
+                    f"Emissao: {(utc_now().date() - timedelta(days=6)).isoformat()}",
                     "Procedimento: Facoemulsificacao",
                     "Sistema: TUSS",
                     "Codigo: 31309054",
@@ -253,8 +255,12 @@ def test_human_review_e2e_flow_and_all_mandatory_negative_security_controls(
     finally:
         db.close()
 
-    app = create_app(settings, engine=migrated_engine, oidc_adapter=adapter, storage=storage)
-    worker = ProcessingWorker(factory, storage, settings, worker_id="test-worker-335")
+    app = create_app(
+        settings, engine=app_engine, auth_engine=auth_engine, oidc_adapter=adapter, storage=storage
+    )
+    worker = ProcessingWorker(
+        create_session_factory(worker_engine), storage, settings, worker_id="test-worker-335"
+    )
 
     # 1. Verify same-origin institutional UI static routes & security headers
     with TestClient(app, base_url="http://127.0.0.1:8000") as anon_client:
@@ -344,7 +350,7 @@ def test_human_review_e2e_flow_and_all_mandatory_negative_security_controls(
                 "Paciente: Helena Sintetica Oliveira",
                 "Nascimento: 1975-08-14",
                 "Identificador: CPF-SYN-335-01",
-                "Emissao: 2026-10-10",
+                f"Emissao: {(utc_now().date() - timedelta(days=7)).isoformat()}",
                 "Procedimento: Facoemulsificacao com implante de lente intraocular",
                 "Sistema: TUSS",
                 "Codigo: 31309054",
@@ -359,7 +365,7 @@ def test_human_review_e2e_flow_and_all_mandatory_negative_security_controls(
                 "Paciente: Helena Sintetica Oliveira",
                 "Nascimento: 1975-08-14",
                 "Identificador: CPF-SYN-335-01",
-                "Emissao: 2026-10-12",
+                f"Emissao: {(utc_now().date() - timedelta(days=5)).isoformat()}",
                 "Procedimento: Facoemulsificacao com implante de lente intraocular",
                 "Sistema: TUSS",
                 "Codigo: 31309054",
@@ -733,7 +739,7 @@ def test_human_review_e2e_flow_and_all_mandatory_negative_security_controls(
                 "Paciente: Marcos Sintetico Souza",
                 "Nascimento: 1968-02-20",
                 "Identificador: CPF-SYN-335-02",
-                "Emissao: 2026-10-15",
+                f"Emissao: {(utc_now().date() - timedelta(days=4)).isoformat()}",
                 "Procedimento: Facoemulsificacao",
                 "Sistema: TUSS",
                 "Codigo: 31309054",
@@ -746,7 +752,7 @@ def test_human_review_e2e_flow_and_all_mandatory_negative_security_controls(
                 "Paciente: Marcos Sintetico Souza",
                 "Nascimento: 1968-02-20",
                 "Identificador: CPF-SYN-335-02",
-                "Emissao: 2026-10-15",
+                f"Emissao: {(utc_now().date() - timedelta(days=4)).isoformat()}",
                 "Procedimento: Facoemulsificacao",
                 "Sistema: TUSS",
                 "Codigo: 31309054",
@@ -855,10 +861,7 @@ def test_human_review_e2e_flow_and_all_mandatory_negative_security_controls(
             db3, TenantContext(organization_id=org_a_id), doc2_id
         )
         assert doc2_row is not None
-        from app.db.base import utc_now
-
         doc2_row.discarded_at = utc_now()
-        doc2_row.discarded_by_user_id = user_ids["admin_a"]
         doc2_row.discard_reason = "Documento descartado em teste de seguranca."
         db3.commit()
     finally:

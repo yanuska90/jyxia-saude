@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings
 from app.core.constants import CSRF_COOKIE_NAME, CSRF_HEADER_NAME, SESSION_COOKIE_NAME
 from app.core.oidc import OidcProviderAdapter
+from app.core.rate_limit import SlidingWindowRateLimiter, resolve_client_ip
 from app.core.rbac import (
     AuthenticatedSessionPrincipal,
     AuthenticationRequiredError,
@@ -38,6 +39,35 @@ def get_session_factory(request: Request) -> sessionmaker[Session]:
     if factory is None:
         raise HTTPException(status_code=503, detail="Institutional database is not configured.")
     return factory
+
+
+def get_auth_session_factory(request: Request) -> sessionmaker[Session]:
+    factory: sessionmaker[Session] | None = getattr(
+        request.app.state, "auth_session_factory", None
+    )
+    if factory is not None:
+        return factory
+    return get_session_factory(request)
+
+
+def enforce_auth_rate_limit(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> None:
+    if not settings.auth_rate_limit_enabled:
+        return
+    limiter: SlidingWindowRateLimiter | None = getattr(
+        request.app.state, "auth_rate_limiter", None
+    )
+    if limiter is None:
+        return
+    client_host = request.client.host if request.client is not None else None
+    client_ip = resolve_client_ip(
+        client_host,
+        request.headers.get("x-forwarded-for"),
+        trusted_proxy_ips=settings.trusted_proxy_ips,
+    )
+    limiter.check(f"auth:{client_ip}")
 
 
 def get_db_session(

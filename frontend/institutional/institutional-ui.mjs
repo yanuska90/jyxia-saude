@@ -52,6 +52,12 @@ const state = {
   compareDocAId: null,
   compareDocBId: null,
   workspaceLoadInFlight: false,
+  sessionAbortController: null,
+  workspaceAbortController: null,
+  newCaseInFlight: false,
+  uploadInFlight: false,
+  compareInFlight: false,
+  reviewInFlight: false,
 
   // PDF.js state
   pdfLib: null,
@@ -117,14 +123,30 @@ function createEl(tag, { className = '', text = '', attrs = {} } = {}) {
   return el;
 }
 
+function isAbortError(err) {
+  return Boolean(err && (err.name === 'AbortError' || err.code === 20));
+}
+
+function generateIdempotencyKey(prefix = 'inst') {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
 function showAlert(message, tone = 'info') {
   const region = document.getElementById('global-alert-region');
   if (!region) return;
   region.replaceChildren();
   if (!message) return;
 
+  const isError = tone === 'error';
   const box = createEl('div', {
     className: `inst-alert inst-alert-${tone}`,
+    attrs: {
+      role: isError ? 'alert' : 'status',
+      'aria-live': isError ? 'assertive' : 'polite',
+    },
   });
   const span = createEl('span', { text: message });
   const closeBtn = createEl('button', {
@@ -139,7 +161,10 @@ function showAlert(message, tone = 'info') {
   region.appendChild(box);
 }
 
-async function apiFetch(path, { method = 'GET', body = null, headers = {}, isBinary = false } = {}) {
+async function apiFetch(
+  path,
+  { method = 'GET', body = null, headers = {}, isBinary = false, signal = null } = {}
+) {
   const reqHeaders = { ...headers };
   const upperMethod = method.toUpperCase();
   if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(upperMethod)) {
@@ -154,13 +179,18 @@ async function apiFetch(path, { method = 'GET', body = null, headers = {}, isBin
     payload = JSON.stringify(body);
   }
 
-  const res = await fetch(path, {
+  const fetchOpts = {
     method: upperMethod,
     headers: reqHeaders,
     body: payload,
     credentials: 'same-origin',
     cache: 'no-store',
-  });
+  };
+  if (signal) {
+    fetchOpts.signal = signal;
+  }
+
+  const res = await fetch(path, fetchOpts);
 
   if (res.status === 401) {
     resetAuthenticatedWorkspaceState();
@@ -243,26 +273,48 @@ function renderAuthGate() {
   newCaseBtn.hidden = !hasPermission('case:write');
 }
 
-function renderFilterTabs() {
+function renderFilterTabs({ focusSelected = false } = {}) {
   const container = document.getElementById('case-filter-tabs');
   container.replaceChildren();
-  for (const f of CASE_FILTERS) {
+  const buttons = [];
+  for (let i = 0; i < CASE_FILTERS.length; i += 1) {
+    const f = CASE_FILTERS[i];
+    const isSelected = f.id === state.activeFilterId;
     const btn = createEl('button', {
       className: 'inst-filter-tab',
       text: f.label,
       attrs: {
         type: 'button',
         role: 'tab',
+        tabindex: isSelected ? '0' : '-1',
         'data-filter-id': f.id,
-        'aria-selected': f.id === state.activeFilterId ? 'true' : 'false',
+        'aria-selected': isSelected ? 'true' : 'false',
       },
     });
     btn.addEventListener('click', () => {
       state.activeFilterId = f.id;
-      renderFilterTabs();
+      renderFilterTabs({ focusSelected: true });
       renderCasesTable();
     });
+    btn.addEventListener('keydown', (e) => {
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') nextIdx = (i + 1) % CASE_FILTERS.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (i - 1 + CASE_FILTERS.length) % CASE_FILTERS.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = CASE_FILTERS.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        state.activeFilterId = CASE_FILTERS[nextIdx].id;
+        renderFilterTabs({ focusSelected: true });
+        renderCasesTable();
+      }
+    });
+    buttons.push(btn);
     container.appendChild(btn);
+  }
+  if (focusSelected) {
+    const activeBtn = buttons.find((b) => b.getAttribute('aria-selected') === 'true');
+    if (activeBtn) activeBtn.focus();
   }
 }
 
@@ -412,14 +464,28 @@ function renderCasesTable() {
 
 async function loadOrganizationCases() {
   if (!state.activeOrgId) return;
-  const data = await apiFetch(`/api/v1/organizations/${state.activeOrgId}/cases`);
+  const signal = state.sessionAbortController?.signal || null;
+  const data = await apiFetch(`/api/v1/organizations/${state.activeOrgId}/cases`, { signal });
+  if (signal?.aborted) return;
   state.cases = Array.isArray(data.cases) ? data.cases : [];
   renderDashboardAndCases();
 }
 
 async function openCaseWorkspace(caseId) {
   if (!state.activeOrgId || !caseId) return;
+  if (state.workspaceAbortController) {
+    try {
+      state.workspaceAbortController.abort();
+    } catch (_e) {
+      // ignore
+    }
+  }
+  const wsController = new AbortController();
+  state.workspaceAbortController = wsController;
+  const signal = wsController.signal;
+
   const loadSeq = ++state.workspaceLoadSeq;
+  const targetOrgId = state.activeOrgId;
   const isNewCase = state.selectedCaseId !== caseId;
   state.selectedCaseId = caseId;
   if (isNewCase) {
@@ -439,13 +505,13 @@ async function openCaseWorkspace(caseId) {
 
   try {
     const [caseSummary, docsResp, runsResp, assessmentsResp, reviewsResp] = await Promise.all([
-      apiFetch(`/api/v1/organizations/${state.activeOrgId}/cases/${caseId}`),
-      apiFetch(`/api/v1/organizations/${state.activeOrgId}/cases/${caseId}/documents?limit=100`),
-      apiFetch(`/api/v1/organizations/${state.activeOrgId}/cases/${caseId}/processing-runs?limit=200`),
-      apiFetch(`/api/v1/organizations/${state.activeOrgId}/cases/${caseId}/consistency-assessments?limit=50`),
-      apiFetch(`/api/v1/organizations/${state.activeOrgId}/cases/${caseId}/human-reviews`),
+      apiFetch(`/api/v1/organizations/${targetOrgId}/cases/${caseId}`, { signal }),
+      apiFetch(`/api/v1/organizations/${targetOrgId}/cases/${caseId}/documents?limit=100`, { signal }),
+      apiFetch(`/api/v1/organizations/${targetOrgId}/cases/${caseId}/processing-runs?limit=200`, { signal }),
+      apiFetch(`/api/v1/organizations/${targetOrgId}/cases/${caseId}/consistency-assessments?limit=50`, { signal }),
+      apiFetch(`/api/v1/organizations/${targetOrgId}/cases/${caseId}/human-reviews`, { signal }),
     ]);
-    if (loadSeq !== state.workspaceLoadSeq) return;
+    if (loadSeq !== state.workspaceLoadSeq || signal.aborted || state.activeOrgId !== targetOrgId) return;
 
     state.selectedCaseSummary = caseSummary;
     state.caseDocuments = Array.isArray(docsResp.documents) ? docsResp.documents : [];
@@ -468,10 +534,12 @@ async function openCaseWorkspace(caseId) {
         if (!ver) return;
         const [fieldsResp, verReviewsResp] = await Promise.all([
           apiFetch(
-            `/api/v1/organizations/${state.activeOrgId}/documents/${doc.document_id}/versions/${ver.version_id}/extracted-fields?latest_only=true`
+            `/api/v1/organizations/${targetOrgId}/documents/${doc.document_id}/versions/${ver.version_id}/extracted-fields?latest_only=true`,
+            { signal }
           ),
           apiFetch(
-            `/api/v1/organizations/${state.activeOrgId}/documents/${doc.document_id}/versions/${ver.version_id}/human-reviews`
+            `/api/v1/organizations/${targetOrgId}/documents/${doc.document_id}/versions/${ver.version_id}/human-reviews`,
+            { signal }
           ),
         ]);
         const rawFields = Array.isArray(fieldsResp.extracted_fields)
@@ -495,7 +563,7 @@ async function openCaseWorkspace(caseId) {
         });
       })
     );
-    if (loadSeq !== state.workspaceLoadSeq) return;
+    if (loadSeq !== state.workspaceLoadSeq || signal.aborted || state.activeOrgId !== targetOrgId) return;
     state.versionBundles = nextBundles;
 
     // Load latest assessment detail if available
@@ -507,9 +575,10 @@ async function openCaseWorkspace(caseId) {
           : state.caseAssessments[0].assessment_id;
       state.selectedAssessmentId = targetAssessmentId;
       const assessDetail = await apiFetch(
-        `/api/v1/organizations/${state.activeOrgId}/cases/${caseId}/consistency-assessments/${targetAssessmentId}`
+        `/api/v1/organizations/${targetOrgId}/cases/${caseId}/consistency-assessments/${targetAssessmentId}`,
+        { signal }
       );
-      if (loadSeq !== state.workspaceLoadSeq) return;
+      if (loadSeq !== state.workspaceLoadSeq || signal.aborted || state.activeOrgId !== targetOrgId) return;
       state.selectedAssessmentDetail = assessDetail;
     } else {
       state.selectedAssessmentId = null;
@@ -552,7 +621,7 @@ async function openCaseWorkspace(caseId) {
       });
     }
   } catch (err) {
-    if (loadSeq === state.workspaceLoadSeq) {
+    if (!isAbortError(err) && loadSeq === state.workspaceLoadSeq && state.authenticated) {
       showAlert(`Falha ao carregar o caso: ${err.message}`, 'error');
     }
   } finally {
@@ -592,7 +661,7 @@ function renderCaseWorkspace() {
 
   const latestAssess = state.caseAssessments[0] || null;
   document.getElementById('kv-case-last-assessment').textContent = latestAssess
-    ? `#${latestAssess.assessment_sequence} · Eixos: ${latestAssess.automated_axes_outcome.toUpperCase()} · Prontidão: ${latestAssess.readiness_state}`
+    ? `#${latestAssess.assessment_sequence} · Eixos: ${getAxisStatusMeta(latestAssess.automated_axes_outcome).badgeText} · Prontidão: ${latestAssess.readiness_state}`
     : 'Nenhuma avaliação dos 4 eixos concluída';
 
   const revCompleted = Boolean(state.caseReviews?.human_review_completed);
@@ -813,8 +882,9 @@ function renderFourAxesPanel() {
   } else {
     selectEl.disabled = false;
     for (const a of state.caseAssessments) {
+      const outcomeMeta = getAxisStatusMeta(a.automated_axes_outcome);
       const opt = createEl('option', {
-        text: `Avaliação #${a.assessment_sequence} · ${a.automated_axes_outcome.toUpperCase()} · Prontidão: ${a.readiness_state} (${formatDateTime(a.assessed_at)})`,
+        text: `Avaliação #${a.assessment_sequence} · ${outcomeMeta.badgeText} · Prontidão: ${a.readiness_state} (${formatDateTime(a.assessed_at)})`,
         attrs: { value: a.assessment_id },
       });
       if (a.assessment_id === state.selectedAssessmentId) {
@@ -992,12 +1062,16 @@ function renderSideBySideComparison() {
         ? 'conflito'
         : row.comparisonOutcome === 'abstention'
         ? 'abstencao'
+        : row.comparisonOutcome === 'complementary'
+        ? 'pendente'
         : 'ok';
     const diagLabel =
       row.comparisonOutcome === 'conflict'
         ? '✕ CONFLITO'
         : row.comparisonOutcome === 'abstention'
         ? '⚠ ABSTENÇÃO / AUSENTE'
+        : row.comparisonOutcome === 'complementary'
+        ? 'ℹ COMPLEMENTAR'
         : '✓ CONVERGENTE';
     tdDiag.appendChild(
       createEl('span', {
@@ -1256,15 +1330,21 @@ async function loadPdfIntoViewer(doc, ver) {
     emptyMsg.textContent = 'Carregando PDF autenticado via BFF...';
     canvasWrap.hidden = true;
 
+    const signal = state.workspaceAbortController?.signal || null;
     const [pdfjs, buffer] = await Promise.all([
       ensurePdfJsLoaded(),
-      apiFetch(contentUrl, { isBinary: true }),
+      apiFetch(contentUrl, { isBinary: true, signal }),
     ]);
     if (!isCurrentLoad()) {
       return;
     }
 
-    const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buffer) });
+    const loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(buffer),
+      isEvalSupported: false,
+      disableFontFace: true,
+      useSystemFonts: true,
+    });
     if (!state.pdfLoadSequencer.registerLoadingTask(loadToken, loadingTask)) {
       return;
     }
@@ -1285,7 +1365,7 @@ async function loadPdfIntoViewer(doc, ver) {
     canvasWrap.hidden = false;
     await renderCurrentPdfPage(loadToken);
   } catch (err) {
-    if (!isCurrentLoad()) {
+    if (isAbortError(err) || !isCurrentLoad()) {
       return;
     }
     state.pdfLoadSequencer.clearDocument(loadToken);
@@ -1323,6 +1403,11 @@ async function renderCurrentPdfPage(expectedToken = state.pdfActiveLoadToken) {
   const ctx = canvas.getContext('2d');
   canvas.width = Math.floor(viewport.width);
   canvas.height = Math.floor(viewport.height);
+  const viewerTitle = document.getElementById('pdf-viewer-title')?.textContent || 'Documento PDF';
+  canvas.setAttribute(
+    'aria-label',
+    `Página ${targetPageNum} de ${state.pdfPageCount || 1} — ${viewerTitle}`
+  );
 
   await page.render({ canvasContext: ctx, viewport }).promise;
   if (!isCurrentToken() || state.pdfDoc !== targetDoc) {
@@ -1401,13 +1486,25 @@ async function highlightFieldEvidenceOnPdf(documentId, versionId, evidenceInfo) 
   }
 }
 
-function resetAuthenticatedWorkspaceState() {
-  if (state.pdfActiveLoadToken) {
+function clearWorkspaceSelectionDom() {
+  state.workspaceLoadSeq += 1;
+  if (state.workspaceAbortController) {
     try {
-      state.pdfLoadSequencer.clearDocument(state.pdfActiveLoadToken);
+      state.workspaceAbortController.abort();
     } catch (_e) {
       // ignore
     }
+    state.workspaceAbortController = null;
+  }
+  try {
+    const cancelToken = state.pdfLoadSequencer.beginLoad({
+      organizationId: null,
+      caseId: null,
+      versionId: null,
+    });
+    state.pdfLoadSequencer.clearDocument(cancelToken);
+  } catch (_e) {
+    // ignore
   }
   if (state.pdfDoc && typeof state.pdfDoc.destroy === 'function') {
     try {
@@ -1416,16 +1513,6 @@ function resetAuthenticatedWorkspaceState() {
       // ignore
     }
   }
-  state.authenticated = false;
-  state.sessionStatus = null;
-  state.userProfile = null;
-  state.organizations = [];
-  state.activeOrgId = null;
-  state.activeMembership = null;
-
-  state.cases = [];
-  state.activeFilterId = 'all';
-  state.searchQuery = '';
 
   state.selectedCaseId = null;
   state.selectedCaseSummary = null;
@@ -1451,27 +1538,76 @@ function resetAuthenticatedWorkspaceState() {
   state.activeHighlights = [];
 
   for (const id of [
-    'cases-table-body',
     'case-documents-tbody',
     'version-extracted-fields-tbody',
     'case-human-reviews-list',
     'pdf-bbox-overlay-layer',
-    'org-select',
     'assessment-history-select',
     'compare-doc-a-select',
     'compare-doc-b-select',
     'side-by-side-tbody',
     'four-axes-grid',
-    'case-pipeline-stages',
-    'case-processing-runs-tbody',
+    'case-pipeline-stepper',
   ]) {
     const el = document.getElementById(id);
     if (el) el.replaceChildren();
   }
-  for (const id of ['user-display-name', 'user-role-badge', 'active-org-caption', 'workspace-case-title']) {
+  for (const id of [
+    'workspace-case-title',
+    'workspace-case-sub',
+    'workspace-readiness-badge',
+    'kv-case-id',
+    'kv-case-readiness',
+    'kv-case-last-run',
+    'kv-case-last-assessment',
+    'kv-case-review-state',
+  ]) {
     const el = document.getElementById(id);
     if (el) el.textContent = '—';
   }
+  const docsCountEl = document.getElementById('kv-case-docs-count');
+  if (docsCountEl) docsCountEl.textContent = '0 / 0';
+  const badge = document.getElementById('workspace-readiness-badge');
+  if (badge) badge.className = 'inst-status-badge';
+
+  const viewerTitle = document.getElementById('pdf-viewer-title');
+  if (viewerTitle) viewerTitle.textContent = 'Nenhum documento selecionado';
+  const hlBanner = document.getElementById('pdf-highlight-banner');
+  if (hlBanner) {
+    hlBanner.textContent = '';
+    hlBanner.hidden = true;
+  }
+  const clearHlBtn = document.getElementById('btn-pdf-clear-highlight');
+  if (clearHlBtn) clearHlBtn.hidden = true;
+  const dlLink = document.getElementById('btn-pdf-download');
+  if (dlLink) {
+    dlLink.href = '#';
+    dlLink.hidden = true;
+  }
+  const emptyPdf = document.getElementById('pdf-empty-message');
+  if (emptyPdf) {
+    emptyPdf.textContent =
+      'Selecione um documento na Seção B para visualizar o PDF original e destacar evidências espaciais.';
+    emptyPdf.hidden = false;
+  }
+  const docMeta = document.getElementById('selected-doc-version-meta');
+  if (docMeta) docMeta.textContent = 'Selecione uma versão documental ativa.';
+  const targetBox = document.getElementById('review-version-target-box');
+  if (targetBox) targetBox.textContent = 'Nenhuma versão documental selecionada.';
+  const reviewNotice = document.getElementById('review-already-recorded-notice');
+  if (reviewNotice) {
+    reviewNotice.textContent = '';
+    reviewNotice.hidden = true;
+  }
+
+  for (const formId of ['upload-doc-form', 'human-review-form']) {
+    const form = document.getElementById(formId);
+    if (form) {
+      if (typeof form.reset === 'function') form.reset();
+      form.hidden = true;
+    }
+  }
+
   const workspace = document.getElementById('case-workspace');
   if (workspace) workspace.hidden = true;
   const canvasWrap = document.getElementById('pdf-canvas-wrapper');
@@ -1482,40 +1618,115 @@ function resetAuthenticatedWorkspaceState() {
     if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
     canvas.width = 0;
     canvas.height = 0;
+    canvas.setAttribute('aria-label', 'Visualização da página do documento PDF');
+  }
+  updatePdfControls();
+}
+
+function resetAuthenticatedWorkspaceState() {
+  if (state.sessionAbortController) {
+    try {
+      state.sessionAbortController.abort();
+    } catch (_e) {
+      // ignore
+    }
+    state.sessionAbortController = null;
+  }
+  clearWorkspaceSelectionDom();
+
+  state.authenticated = false;
+  state.sessionStatus = null;
+  state.userProfile = null;
+  state.organizations = [];
+  state.activeOrgId = null;
+  state.activeMembership = null;
+
+  state.cases = [];
+  state.activeFilterId = 'all';
+  state.searchQuery = '';
+  state.newCaseInFlight = false;
+  state.uploadInFlight = false;
+  state.compareInFlight = false;
+  state.reviewInFlight = false;
+
+  for (const id of ['cases-table-body', 'org-select', 'case-filter-tabs']) {
+    const el = document.getElementById(id);
+    if (el) el.replaceChildren();
+  }
+  for (const id of ['user-display-name', 'user-role-badge', 'active-org-caption']) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = '—';
+  }
+  for (const metricId of [
+    'metric-total-cases',
+    'metric-awaiting-processing',
+    'metric-awaiting-review',
+    'metric-with-conflicts',
+    'metric-with-abstentions',
+    'metric-processing-completed',
+    'metric-with-review',
+  ]) {
+    const mEl = document.getElementById(metricId);
+    if (mEl) mEl.textContent = '0';
+  }
+  const searchInput = document.getElementById('case-search-input');
+  if (searchInput) searchInput.value = '';
+  const newCaseForm = document.getElementById('new-case-form');
+  if (newCaseForm) {
+    if (typeof newCaseForm.reset === 'function') newCaseForm.reset();
+    newCaseForm.hidden = true;
   }
 }
 
 if (typeof window !== 'undefined') {
-  Object.defineProperty(window, '__JYXIA_INST_DEBUG_STATE__', {
-    configurable: false,
-    enumerable: false,
-    get() {
-      return Object.freeze({
-        authenticated: Boolean(state.authenticated),
-        hasUserProfile: Boolean(state.userProfile),
-        organizationsCount: Array.isArray(state.organizations) ? state.organizations.length : 0,
-        activeOrgId: state.activeOrgId || null,
-        casesCount: Array.isArray(state.cases) ? state.cases.length : 0,
-        selectedCaseId: state.selectedCaseId || null,
-        versionBundlesCount: state.versionBundles instanceof Map ? state.versionBundles.size : 0,
-        hasPdfDoc: Boolean(state.pdfDoc),
-      });
-    },
-  });
+  const host = String(window.location?.hostname || '').toLowerCase();
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  const debugQuery = new URLSearchParams(window.location?.search || '').get('debug') === '1';
+  if (isLoopback || debugQuery) {
+    Object.defineProperty(window, '__JYXIA_INST_DEBUG_STATE__', {
+      configurable: false,
+      enumerable: false,
+      get() {
+        return Object.freeze({
+          authenticated: Boolean(state.authenticated),
+          hasUserProfile: Boolean(state.userProfile),
+          organizationsCount: Array.isArray(state.organizations) ? state.organizations.length : 0,
+          activeOrgId: state.activeOrgId || null,
+          casesCount: Array.isArray(state.cases) ? state.cases.length : 0,
+          selectedCaseId: state.selectedCaseId || null,
+          versionBundlesCount: state.versionBundles instanceof Map ? state.versionBundles.size : 0,
+          hasPdfDoc: Boolean(state.pdfDoc),
+        });
+      },
+    });
+  }
 }
 
 async function bootstrapSession() {
+  if (state.sessionAbortController) {
+    try {
+      state.sessionAbortController.abort();
+    } catch (_e) {
+      // ignore
+    }
+  }
+  const sessController = new AbortController();
+  state.sessionAbortController = sessController;
+  const signal = sessController.signal;
+
   try {
-    const sessionData = await apiFetch('/api/v1/auth/session');
+    const sessionData = await apiFetch('/api/v1/auth/session', { signal });
+    if (signal.aborted) return;
     state.sessionStatus = sessionData;
     state.authenticated = Boolean(sessionData.authenticated);
     state.csrfCookieName = sessionData.csrf_cookie_name || 'jyxia_csrf';
     state.csrfHeaderName = sessionData.csrf_header_name || 'X-CSRF-Token';
 
     const [me, orgsResp] = await Promise.all([
-      apiFetch('/api/v1/me'),
-      apiFetch('/api/v1/me/organizations'),
+      apiFetch('/api/v1/me', { signal }),
+      apiFetch('/api/v1/me/organizations', { signal }),
     ]);
+    if (signal.aborted) return;
     state.userProfile = me;
     const orgList = Array.isArray(orgsResp)
       ? orgsResp
@@ -1537,7 +1748,9 @@ async function bootstrapSession() {
       const selResp = await apiFetch('/api/v1/auth/select-organization', {
         method: 'POST',
         body: { organization_id: initialOrgId },
+        signal,
       });
+      if (signal.aborted) return;
       serverActiveOrgId = selResp?.active_organization_id || initialOrgId;
       state.userProfile.active_organization_id = serverActiveOrgId;
     }
@@ -1549,11 +1762,13 @@ async function bootstrapSession() {
     renderAuthGate();
     if (state.activeOrgId) {
       await loadOrganizationCases();
+      if (signal.aborted) return;
       if (state.cases.length > 0 && !state.selectedCaseId) {
         await openCaseWorkspace(state.cases[0].case_id);
       }
     }
-  } catch (_err) {
+  } catch (err) {
+    if (isAbortError(err)) return;
     resetAuthenticatedWorkspaceState();
     renderAuthGate();
   }
@@ -1562,40 +1777,60 @@ async function bootstrapSession() {
 function wireEventListeners() {
   // Refresh all
   document.getElementById('btn-refresh-all').addEventListener('click', async () => {
-    await loadOrganizationCases();
-    if (state.selectedCaseId) {
-      await openCaseWorkspace(state.selectedCaseId);
+    try {
+      await loadOrganizationCases();
+      if (state.selectedCaseId) {
+        await openCaseWorkspace(state.selectedCaseId);
+      }
+      showAlert('Dados atualizados a partir da API institucional.', 'info');
+    } catch (err) {
+      if (!isAbortError(err)) {
+        showAlert(`Falha ao atualizar dados: ${err.message}`, 'error');
+      }
     }
-    showAlert('Dados atualizados a partir da API institucional.', 'info');
   });
 
   // Organization switcher
   document.getElementById('org-select').addEventListener('change', async (e) => {
     const newOrgId = e.target.value;
     if (!newOrgId || newOrgId === state.activeOrgId) return;
+    clearWorkspaceSelectionDom();
     try {
       await apiFetch('/api/v1/auth/select-organization', {
         method: 'POST',
         body: { organization_id: newOrgId },
       });
-      state.selectedCaseId = null;
-      document.getElementById('case-workspace').hidden = true;
+      state.cases = [];
+      renderDashboardAndCases();
       await bootstrapSession();
       showAlert('Contexto organizacional alterado com sucesso.', 'success');
     } catch (err) {
-      showAlert(`Falha ao alternar organização: ${err.message}`, 'error');
+      if (!isAbortError(err)) {
+        showAlert(`Falha ao alternar organização: ${err.message}`, 'error');
+      }
     }
   });
 
-  // Logout
+  // Logout (server session revocation + optional RP-initiated IdP end_session redirect)
   document.getElementById('btn-logout').addEventListener('click', async () => {
+    let endSessionUrl = null;
     try {
-      await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+      const logoutResp = await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+      if (logoutResp && typeof logoutResp.end_session_url === 'string' && logoutResp.end_session_url) {
+        const parsed = new URL(logoutResp.end_session_url, window.location.origin);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          endSessionUrl = parsed.href;
+        }
+      }
     } catch (_e) {
-      // ignore
+      // ignore network/401 errors during logout cleanup
     }
     resetAuthenticatedWorkspaceState();
     renderAuthGate();
+    if (endSessionUrl) {
+      window.location.assign(endSessionUrl);
+      return;
+    }
     showAlert('Sessão institucional encerrada.', 'info');
   });
 
@@ -1615,10 +1850,14 @@ function wireEventListeners() {
   });
   newCaseForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (state.newCaseInFlight) return;
     const caseCode = document.getElementById('input-case-code').value.trim();
     const procRef = document.getElementById('input-proc-ref').value.trim() || null;
     const extRef = document.getElementById('input-ext-ref').value.trim() || null;
     const latRef = document.getElementById('input-laterality-ref').value.trim() || null;
+    const submitBtn = document.getElementById('btn-submit-new-case');
+    state.newCaseInFlight = true;
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const created = await apiFetch(`/api/v1/organizations/${state.activeOrgId}/cases`, {
         method: 'POST',
@@ -1635,7 +1874,12 @@ function wireEventListeners() {
       await loadOrganizationCases();
       await openCaseWorkspace(created.case_id);
     } catch (err) {
-      showAlert(`Falha ao criar caso: ${err.message}`, 'error');
+      if (!isAbortError(err)) {
+        showAlert(`Falha ao criar caso: ${err.message}`, 'error');
+      }
+    } finally {
+      state.newCaseInFlight = false;
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -1648,11 +1892,17 @@ function wireEventListeners() {
 
   // Enqueue 4-axis comparison
   document.getElementById('btn-trigger-compare').addEventListener('click', async () => {
-    if (!state.selectedCaseId) return;
+    if (!state.selectedCaseId || state.compareInFlight) return;
+    const compareBtn = document.getElementById('btn-trigger-compare');
+    state.compareInFlight = true;
+    if (compareBtn) compareBtn.disabled = true;
     try {
       const run = await apiFetch(
         `/api/v1/organizations/${state.activeOrgId}/cases/${state.selectedCaseId}/consistency-assessments`,
-        { method: 'POST' }
+        {
+          method: 'POST',
+          headers: { 'Idempotency-Key': generateIdempotencyKey('cmp') },
+        }
       );
       showAlert(
         `Comparação determinística dos 4 eixos enfileirada (run: ${run.processing_run_id}, status: ${run.status}).`,
@@ -1660,7 +1910,12 @@ function wireEventListeners() {
       );
       await openCaseWorkspace(state.selectedCaseId);
     } catch (err) {
-      showAlert(`Não foi possível enfileirar comparação: ${err.message}`, 'error');
+      if (!isAbortError(err)) {
+        showAlert(`Não foi possível enfileirar comparação: ${err.message}`, 'error');
+      }
+    } finally {
+      state.compareInFlight = false;
+      if (compareBtn) compareBtn.disabled = false;
     }
   });
 
@@ -1674,7 +1929,7 @@ function wireEventListeners() {
   });
   uploadForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (!state.selectedCaseId) return;
+    if (!state.selectedCaseId || state.uploadInFlight) return;
     const fileInput = document.getElementById('upload-file-input');
     const file = fileInput.files?.[0];
     if (!file) {
@@ -1686,10 +1941,17 @@ function wireEventListeners() {
     fd.append('source_label', document.getElementById('upload-source-label').value.trim());
     fd.append('file', file, file.name);
 
+    const submitBtn = document.getElementById('btn-submit-upload-doc');
+    state.uploadInFlight = true;
+    if (submitBtn) submitBtn.disabled = true;
     try {
       const res = await apiFetch(
         `/api/v1/organizations/${state.activeOrgId}/cases/${state.selectedCaseId}/documents`,
-        { method: 'POST', body: fd }
+        {
+          method: 'POST',
+          body: fd,
+          headers: { 'Idempotency-Key': generateIdempotencyKey('upl') },
+        }
       );
       uploadForm.reset();
       uploadForm.hidden = true;
@@ -1700,7 +1962,12 @@ function wireEventListeners() {
       );
       await openCaseWorkspace(state.selectedCaseId);
     } catch (err) {
-      showAlert(`Falha no upload documental: ${err.message}`, 'error');
+      if (!isAbortError(err)) {
+        showAlert(`Falha no upload documental: ${err.message}`, 'error');
+      }
+    } finally {
+      state.uploadInFlight = false;
+      if (submitBtn) submitBtn.disabled = false;
     }
   });
 
@@ -1711,12 +1978,15 @@ function wireEventListeners() {
     try {
       state.selectedAssessmentId = assessId;
       state.selectedAssessmentDetail = await apiFetch(
-        `/api/v1/organizations/${state.activeOrgId}/cases/${state.selectedCaseId}/consistency-assessments/${assessId}`
+        `/api/v1/organizations/${state.activeOrgId}/cases/${state.selectedCaseId}/consistency-assessments/${assessId}`,
+        { signal: state.workspaceAbortController?.signal || null }
       );
       renderFourAxesPanel();
       renderSideBySideComparison();
     } catch (err) {
-      showAlert(`Falha ao carregar avaliação histórica: ${err.message}`, 'error');
+      if (!isAbortError(err)) {
+        showAlert(`Falha ao carregar avaliação histórica: ${err.message}`, 'error');
+      }
     }
   });
 
@@ -1731,43 +2001,62 @@ function wireEventListeners() {
   });
 
   // PDF viewer controls
-  document.getElementById('btn-pdf-prev').addEventListener('click', async () => {
-    if (state.pdfDoc && state.pdfPageNum > 1) {
-      state.pdfPageNum -= 1;
-      await renderCurrentPdfPage();
+  const safePdfRender = async (fn) => {
+    try {
+      await fn();
+    } catch (err) {
+      if (!isAbortError(err)) {
+        showAlert(`Falha ao atualizar visualização do PDF: ${err.message}`, 'error');
+      }
     }
-  });
-  document.getElementById('btn-pdf-next').addEventListener('click', async () => {
-    if (state.pdfDoc && state.pdfPageNum < state.pdfPageCount) {
-      state.pdfPageNum += 1;
-      await renderCurrentPdfPage();
-    }
-  });
-  document.getElementById('btn-pdf-zoom-out').addEventListener('click', async () => {
-    if (state.pdfDoc && state.pdfScale > 0.6) {
-      state.pdfScale = Math.max(0.6, Number((state.pdfScale - 0.2).toFixed(2)));
-      await renderCurrentPdfPage();
-    }
-  });
-  document.getElementById('btn-pdf-zoom-in').addEventListener('click', async () => {
-    if (state.pdfDoc && state.pdfScale < 2.4) {
-      state.pdfScale = Math.min(2.4, Number((state.pdfScale + 0.2).toFixed(2)));
-      await renderCurrentPdfPage();
-    }
-  });
-  document.getElementById('btn-pdf-clear-highlight').addEventListener('click', async () => {
-    state.activeHighlights = [];
-    document.getElementById('pdf-highlight-banner').hidden = true;
-    document.getElementById('btn-pdf-clear-highlight').hidden = true;
-    if (state.pdfDoc) {
-      await renderCurrentPdfPage();
-    }
-  });
+  };
+  document.getElementById('btn-pdf-prev').addEventListener('click', () =>
+    safePdfRender(async () => {
+      if (state.pdfDoc && state.pdfPageNum > 1) {
+        state.pdfPageNum -= 1;
+        await renderCurrentPdfPage();
+      }
+    })
+  );
+  document.getElementById('btn-pdf-next').addEventListener('click', () =>
+    safePdfRender(async () => {
+      if (state.pdfDoc && state.pdfPageNum < state.pdfPageCount) {
+        state.pdfPageNum += 1;
+        await renderCurrentPdfPage();
+      }
+    })
+  );
+  document.getElementById('btn-pdf-zoom-out').addEventListener('click', () =>
+    safePdfRender(async () => {
+      if (state.pdfDoc && state.pdfScale > 0.6) {
+        state.pdfScale = Math.max(0.6, Number((state.pdfScale - 0.2).toFixed(2)));
+        await renderCurrentPdfPage();
+      }
+    })
+  );
+  document.getElementById('btn-pdf-zoom-in').addEventListener('click', () =>
+    safePdfRender(async () => {
+      if (state.pdfDoc && state.pdfScale < 2.4) {
+        state.pdfScale = Math.min(2.4, Number((state.pdfScale + 0.2).toFixed(2)));
+        await renderCurrentPdfPage();
+      }
+    })
+  );
+  document.getElementById('btn-pdf-clear-highlight').addEventListener('click', () =>
+    safePdfRender(async () => {
+      state.activeHighlights = [];
+      document.getElementById('pdf-highlight-banner').hidden = true;
+      document.getElementById('btn-pdf-clear-highlight').hidden = true;
+      if (state.pdfDoc) {
+        await renderCurrentPdfPage();
+      }
+    })
+  );
 
   // Human Review submission
   document.getElementById('human-review-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (!state.selectedDocumentId || !state.selectedVersionId) return;
+    if (!state.selectedDocumentId || !state.selectedVersionId || state.reviewInFlight) return;
 
     const actionType = document.getElementById('review-action-type').value;
     const fieldKey = document.getElementById('review-field-key').value || null;
@@ -1786,6 +2075,7 @@ function wireEventListeners() {
     }
 
     const submitBtn = document.getElementById('btn-submit-human-review');
+    state.reviewInFlight = true;
     submitBtn.disabled = true;
     try {
       const recorded = await apiFetch(
@@ -1807,8 +2097,11 @@ function wireEventListeners() {
       );
       await openCaseWorkspace(state.selectedCaseId);
     } catch (err) {
-      showAlert(`Falha ao registrar revisão administrativa: ${err.message}`, 'error');
+      if (!isAbortError(err)) {
+        showAlert(`Falha ao registrar revisão administrativa: ${err.message}`, 'error');
+      }
     } finally {
+      state.reviewInFlight = false;
       submitBtn.disabled = false;
     }
   });

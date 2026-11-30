@@ -217,15 +217,18 @@ class Settings(BaseModel):
     app_name: str = Field(default=APP_NAME, min_length=1, max_length=120)
     app_version: str = Field(default=APP_VERSION, min_length=1, max_length=32)
     env: Literal["development", "test", "staging", "production"] = "development"
+    runtime_role: Literal["api", "worker"] = "api"
     debug: bool = False
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
     database_url: str | None = None
+    auth_database_url: str | None = None
     worker_database_url: str | None = None
     migration_database_url: str | None = None
     storage_root: str = Field(default="../JYXIA_LOCAL_WORK/synthetic_storage", min_length=1)
     allow_local_synthetic_storage: bool = True
     max_document_bytes: int = Field(default=DEFAULT_MAX_DOCUMENT_BYTES, ge=1024, le=52_428_800)
+    max_json_body_bytes: int = Field(default=1_048_576, ge=4096, le=10_485_760)
 
     # Async background processing worker
     worker_enabled: bool = True
@@ -272,6 +275,9 @@ class Settings(BaseModel):
     pdf_max_complexity_objects: int = Field(
         default=DEFAULT_PDF_MAX_COMPLEXITY_OBJECTS, ge=50, le=500_000
     )
+    worker_pdf_subprocess_isolation: bool = True
+    pdf_subprocess_max_memory_mb: int = Field(default=512, ge=128, le=4096)
+    worker_heartbeat_path: str | None = None
 
     app_base_url: str = "http://127.0.0.1:8000"
     cors_allowed_origins: tuple[str, ...] = ()
@@ -294,7 +300,14 @@ class Settings(BaseModel):
     oidc_http_timeout_seconds: float = Field(default=5.0, ge=1.0, le=30.0)
     oidc_jwks_cache_ttl_seconds: int = Field(default=300, ge=30, le=3600)
     oidc_jwks_refresh_cooldown_seconds: int = Field(default=15, ge=1, le=300)
+    oidc_dns_pin_ttl_seconds: int = Field(default=120, ge=30, le=300)
     oidc_allow_http_dev: bool = False
+
+    # Authentication rate limiting & proxy boundary
+    auth_rate_limit_enabled: bool = True
+    auth_rate_limit_max_requests: int = Field(default=30, ge=1, le=1000)
+    auth_rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
+    trusted_proxy_ips: tuple[str, ...] = ()
 
     # Session & CSRF
     session_secret: str = _DEFAULT_DEV_SESSION_SECRET
@@ -303,7 +316,7 @@ class Settings(BaseModel):
     session_idle_timeout_seconds: int = Field(default=1800, ge=60, le=86400)
     session_absolute_timeout_seconds: int = Field(default=28800, ge=300, le=604800)
 
-    @field_validator("database_url", "worker_database_url", "migration_database_url")
+    @field_validator("database_url", "auth_database_url", "worker_database_url", "migration_database_url")
     @classmethod
     def _validate_database_url(cls, value: str | None) -> str | None:
         if value is None:
@@ -403,6 +416,37 @@ class Settings(BaseModel):
             env_label = self.env.capitalize()
             if self.debug or self.log_level == "DEBUG":
                 raise ValueError(f"Debug mode and DEBUG logging are prohibited in {self.env}.")
+            if self.allow_local_synthetic_storage:
+                raise ValueError(
+                    f"Local synthetic disk storage must be disabled when JYXIA_ENV={self.env}."
+                )
+
+            if self.runtime_role == "worker":
+                if not self.worker_database_url:
+                    raise ValueError(
+                        f"{env_label} worker requires explicit JYXIA_WORKER_DATABASE_URL."
+                    )
+                if self.worker_database_url.startswith("sqlite"):
+                    raise ValueError(f"SQLite is prohibited for worker in JYXIA_ENV={self.env}.")
+                parsed_wdb = urlparse(self.worker_database_url)
+                wdb_user = (parsed_wdb.username or "").strip().lower()
+                wdb_pw = parsed_wdb.password or ""
+                if not wdb_user or wdb_user in _FORBIDDEN_RUNTIME_DB_USERS:
+                    raise ValueError(
+                        f"{env_label} worker database URL cannot use privileged/default role '{wdb_user}'."
+                    )
+                if _is_weak_secret(wdb_pw, min_len=12):
+                    raise ValueError(
+                        f"{env_label} worker database credentials must be strong non-placeholder secrets."
+                    )
+                if self.migration_database_url:
+                    parsed_mig = urlparse(self.migration_database_url)
+                    if parsed_mig.username and parsed_mig.username == parsed_wdb.username:
+                        raise ValueError(
+                            f"{env_label} worker database role must differ from migration database role."
+                        )
+                return self
+
             if not self.database_url:
                 raise ValueError(f"{env_label} environment requires JYXIA_DATABASE_URL.")
             if self.database_url.startswith("sqlite"):
@@ -424,6 +468,33 @@ class Settings(BaseModel):
                     raise ValueError(
                         f"{env_label} runtime database role must differ from migration database role."
                     )
+            if not self.auth_database_url:
+                raise ValueError(
+                    f"{env_label} environment requires dedicated JYXIA_AUTH_DATABASE_URL (jyxia_auth role)."
+                )
+            if self.auth_database_url.startswith("sqlite"):
+                raise ValueError(f"SQLite is prohibited for auth role in JYXIA_ENV={self.env}.")
+            parsed_adb = urlparse(self.auth_database_url)
+            adb_user = (parsed_adb.username or "").strip().lower()
+            adb_pw = parsed_adb.password or ""
+            if not adb_user or adb_user in _FORBIDDEN_RUNTIME_DB_USERS:
+                raise ValueError(
+                    f"{env_label} auth database URL cannot use privileged/default role '{adb_user}'."
+                )
+            if adb_user == db_user:
+                raise ValueError(
+                    f"{env_label} auth database role must differ from runtime API role '{db_user}'."
+                )
+            if _is_weak_secret(adb_pw, min_len=12):
+                raise ValueError(
+                    f"{env_label} auth database credentials must be strong non-placeholder secrets."
+                )
+            if self.migration_database_url:
+                parsed_mig = urlparse(self.migration_database_url)
+                if parsed_mig.username and parsed_mig.username == parsed_adb.username:
+                    raise ValueError(
+                        f"{env_label} auth database role must differ from migration database role."
+                    )
             if self.worker_database_url:
                 if self.worker_database_url.startswith("sqlite"):
                     raise ValueError(f"SQLite is prohibited for worker in JYXIA_ENV={self.env}.")
@@ -433,6 +504,10 @@ class Settings(BaseModel):
                 if not wdb_user or wdb_user in _FORBIDDEN_RUNTIME_DB_USERS:
                     raise ValueError(
                         f"{env_label} worker database URL cannot use privileged/default role '{wdb_user}'."
+                    )
+                if wdb_user in {db_user, adb_user}:
+                    raise ValueError(
+                        f"{env_label} worker database role must differ from API and auth roles."
                     )
                 if _is_weak_secret(wdb_pw, min_len=12):
                     raise ValueError(
@@ -511,6 +586,9 @@ class Settings(BaseModel):
     def masked_database_url(self) -> str:
         return mask_database_url(self.database_url)
 
+    def masked_auth_database_url(self) -> str:
+        return mask_database_url(self.auth_database_url)
+
     def masked_worker_database_url(self) -> str:
         return mask_database_url(self.worker_database_url)
 
@@ -518,9 +596,23 @@ class Settings(BaseModel):
         return (
             f"Settings(app_name={self.app_name!r}, app_version={self.app_version!r}, "
             f"env={self.env!r}, debug={self.debug!r}, "
-            f"database_url={self.masked_database_url()!r}, oidc_enabled={self.oidc_enabled!r}, "
+            f"database_url={self.masked_database_url()!r}, "
+            f"auth_database_url={self.masked_auth_database_url()!r}, "
+            f"oidc_enabled={self.oidc_enabled!r}, "
             f"oidc_mfa_required={self.oidc_mfa_required!r})"
         )
+
+
+def _format_sanitized_validation_error(exc: ValidationError) -> str:
+    """Format Pydantic ValidationError without echoing input values, DSNs, or secrets."""
+    from app.core.logging import redact_sensitive_text
+
+    parts: list[str] = []
+    for err in exc.errors(include_url=False, include_input=False):
+        loc = ".".join(str(item) for item in err.get("loc", ())) or "settings"
+        msg = redact_sensitive_text(str(err.get("msg", "Invalid configuration value.")))
+        parts.append(f"{loc}: {msg}")
+    return "; ".join(parts) if parts else "Configuration validation failed."
 
 
 def load_settings(
@@ -531,6 +623,7 @@ def load_settings(
     """Build and validate Settings from an environment mapping without mutating globals."""
     source = os.environ if environ is None else environ
     raw_db = source.get("JYXIA_DATABASE_URL") or source.get("APP_DATABASE_URL")
+    raw_adb = source.get("JYXIA_AUTH_DATABASE_URL") or source.get("AUTH_DATABASE_URL")
     raw_wdb = source.get("JYXIA_WORKER_DATABASE_URL") or source.get("WORKER_DATABASE_URL")
     raw_mig_db = source.get("JYXIA_MIGRATION_DATABASE_URL") or source.get("MIGRATION_DATABASE_URL")
     raw_issuer = source.get("JYXIA_OIDC_ISSUER") or source.get("OIDC_ISSUER")
@@ -539,6 +632,7 @@ def load_settings(
     raw_redirect = source.get("JYXIA_OIDC_REDIRECT_URI") or source.get("OIDC_REDIRECT_URI")
     raw_post_logout = source.get("JYXIA_OIDC_POST_LOGOUT_REDIRECT_URI")
     raw_audience = source.get("JYXIA_OIDC_AUDIENCE") or source.get("OIDC_AUDIENCE")
+    raw_hb = source.get("JYXIA_WORKER_HEARTBEAT_PATH")
     env_name = (source.get("JYXIA_ENV") or "development").strip().lower()
     default_secure_cookie = env_name in {"staging", "production"}
 
@@ -552,6 +646,7 @@ def load_settings(
             debug=_parse_bool(source.get("JYXIA_DEBUG"), default=False, field_name="JYXIA_DEBUG"),
             log_level=(source.get("JYXIA_LOG_LEVEL") or "INFO").strip().upper(),  # type: ignore[arg-type]
             database_url=raw_db.strip() if raw_db and raw_db.strip() else None,
+            auth_database_url=raw_adb.strip() if raw_adb and raw_adb.strip() else None,
             worker_database_url=raw_wdb.strip() if raw_wdb and raw_wdb.strip() else None,
             migration_database_url=raw_mig_db.strip() if raw_mig_db and raw_mig_db.strip() else None,
             storage_root=(
@@ -560,6 +655,276 @@ def load_settings(
             allow_local_synthetic_storage=_parse_bool(
                 source.get("JYXIA_ALLOW_LOCAL_SYNTHETIC_STORAGE"),
                 default=True,
+                field_name="JYXIA_ALLOW_LOCAL_SYNTHETIC_STORAGE",
+            ),
+            max_document_bytes=_parse_int(
+                source.get("JYXIA_MAX_DOCUMENT_BYTES"),
+                default=DEFAULT_MAX_DOCUMENT_BYTES,
+                field_name="JYXIA_MAX_DOCUMENT_BYTES",
+            ),
+            max_json_body_bytes=_parse_int(
+                source.get("JYXIA_MAX_JSON_BODY_BYTES"),
+                default=1_048_576,
+                field_name="JYXIA_MAX_JSON_BODY_BYTES",
+            ),
+            worker_enabled=_parse_bool(
+                source.get("JYXIA_WORKER_ENABLED"),
+                default=True,
+                field_name="JYXIA_WORKER_ENABLED",
+            ),
+            worker_id=(source.get("JYXIA_WORKER_ID") or DEFAULT_WORKER_ID).strip(),
+            worker_poll_interval_seconds=_parse_float(
+                source.get("JYXIA_WORKER_POLL_INTERVAL_SECONDS"),
+                default=DEFAULT_WORKER_POLL_INTERVAL_SECONDS,
+                field_name="JYXIA_WORKER_POLL_INTERVAL_SECONDS",
+            ),
+            worker_lease_seconds=_parse_int(
+                source.get("JYXIA_WORKER_LEASE_SECONDS"),
+                default=DEFAULT_WORKER_LEASE_SECONDS,
+                field_name="JYXIA_WORKER_LEASE_SECONDS",
+            ),
+            worker_max_attempts=_parse_int(
+                source.get("JYXIA_WORKER_MAX_ATTEMPTS"),
+                default=DEFAULT_PROCESSING_MAX_ATTEMPTS,
+                field_name="JYXIA_WORKER_MAX_ATTEMPTS",
+            ),
+            worker_retry_backoff_min_seconds=_parse_float(
+                source.get("JYXIA_WORKER_RETRY_BACKOFF_MIN_SECONDS"),
+                default=DEFAULT_PROCESSING_RETRY_BACKOFF_MIN_SECONDS,
+                field_name="JYXIA_WORKER_RETRY_BACKOFF_MIN_SECONDS",
+            ),
+            worker_retry_backoff_max_seconds=_parse_float(
+                source.get("JYXIA_WORKER_RETRY_BACKOFF_MAX_SECONDS"),
+                default=DEFAULT_PROCESSING_RETRY_BACKOFF_MAX_SECONDS,
+                field_name="JYXIA_WORKER_RETRY_BACKOFF_MAX_SECONDS",
+            ),
+            worker_retry_jitter_ratio=_parse_float(
+                source.get("JYXIA_WORKER_RETRY_JITTER_RATIO"),
+                default=DEFAULT_PROCESSING_RETRY_JITTER_RATIO,
+                field_name="JYXIA_WORKER_RETRY_JITTER_RATIO",
+            ),
+            worker_max_jobs_per_cycle=_parse_int(
+                source.get("JYXIA_WORKER_MAX_JOBS_PER_CYCLE"),
+                default=DEFAULT_WORKER_MAX_JOBS_PER_CYCLE,
+                field_name="JYXIA_WORKER_MAX_JOBS_PER_CYCLE",
+            ),
+            worker_extract_pdf_text_extractor_version=(
+                source.get("JYXIA_PDF_EXTRACTOR_VERSION") or DEFAULT_PDF_TEXT_EXTRACTOR_VERSION
+            ).strip(),
+            consistency_engine_version=(
+                source.get("JYXIA_CONSISTENCY_ENGINE_VERSION")
+                or DEFAULT_CONSISTENCY_ENGINE_VERSION
+            ).strip(),
+            consistency_policy_version=(
+                source.get("JYXIA_CONSISTENCY_POLICY_VERSION")
+                or DEFAULT_CONSISTENCY_POLICY_VERSION
+            ).strip(),
+            consistency_temporality_max_age_days=_parse_int(
+                source.get("JYXIA_CONSISTENCY_TEMPORALITY_MAX_AGE_DAYS"),
+                default=DEFAULT_CONSISTENCY_TEMPORALITY_MAX_AGE_DAYS,
+                field_name="JYXIA_CONSISTENCY_TEMPORALITY_MAX_AGE_DAYS",
+            ),
+            worker_auto_chain_consistency_comparison=_parse_bool(
+                source.get("JYXIA_WORKER_AUTO_CHAIN_CONSISTENCY_COMPARISON"),
+                default=True,
+                field_name="JYXIA_WORKER_AUTO_CHAIN_CONSISTENCY_COMPARISON",
+            ),
+            pdf_max_pages=_parse_int(
+                source.get("JYXIA_PDF_MAX_PAGES"),
+                default=DEFAULT_PDF_MAX_PAGES,
+                field_name="JYXIA_PDF_MAX_PAGES",
+            ),
+            pdf_max_extracted_chars=_parse_int(
+                source.get("JYXIA_PDF_MAX_EXTRACTED_CHARS"),
+                default=DEFAULT_PDF_MAX_EXTRACTED_CHARS,
+                field_name="JYXIA_PDF_MAX_EXTRACTED_CHARS",
+            ),
+            pdf_max_words_per_doc=_parse_int(
+                source.get("JYXIA_PDF_MAX_WORDS_PER_DOC"),
+                default=DEFAULT_PDF_MAX_WORDS_PER_DOC,
+                field_name="JYXIA_PDF_MAX_WORDS_PER_DOC",
+            ),
+            pdf_max_blocks_per_page=_parse_int(
+                source.get("JYXIA_PDF_MAX_BLOCKS_PER_PAGE"),
+                default=DEFAULT_PDF_MAX_BLOCKS_PER_PAGE,
+                field_name="JYXIA_PDF_MAX_BLOCKS_PER_PAGE",
+            ),
+            pdf_extraction_timeout_seconds=_parse_float(
+                source.get("JYXIA_PDF_EXTRACTION_TIMEOUT_SECONDS"),
+                default=DEFAULT_PDF_EXTRACTION_TIMEOUT_SECONDS,
+                field_name="JYXIA_PDF_EXTRACTION_TIMEOUT_SECONDS",
+            ),
+            pdf_max_complexity_objects=_parse_int(
+                source.get("JYXIA_PDF_MAX_COMPLEXITY_OBJECTS"),
+                default=DEFAULT_PDF_MAX_COMPLEXITY_OBJECTS,
+                field_name="JYXIA_PDF_MAX_COMPLEXITY_OBJECTS",
+            ),
+            worker_pdf_subprocess_isolation=_parse_bool(
+                source.get("JYXIA_WORKER_PDF_SUBPROCESS_ISOLATION"),
+                default=True,
+                field_name="JYXIA_WORKER_PDF_SUBPROCESS_ISOLATION",
+            ),
+            pdf_subprocess_max_memory_mb=_parse_int(
+                source.get("JYXIA_PDF_SUBPROCESS_MAX_MEMORY_MB"),
+                default=512,
+                field_name="JYXIA_PDF_SUBPROCESS_MAX_MEMORY_MB",
+            ),
+            worker_heartbeat_path=raw_hb.strip() if raw_hb and raw_hb.strip() else None,
+            app_base_url=(source.get("JYXIA_APP_BASE_URL") or "http://127.0.0.1:8000").strip().rstrip("/"),
+            cors_allowed_origins=_parse_csv(source.get("JYXIA_CORS_ALLOWED_ORIGINS")),
+            oidc_enabled=_parse_bool(
+                source.get("JYXIA_OIDC_ENABLED"),
+                default=False,
+                field_name="JYXIA_OIDC_ENABLED",
+            ),
+            oidc_issuer=raw_issuer.strip().rstrip("/") if raw_issuer and raw_issuer.strip() else None,
+            oidc_client_id=raw_client.strip() if raw_client and raw_client.strip() else None,
+            oidc_client_secret=raw_secret.strip() if raw_secret and raw_secret.strip() else None,
+            oidc_redirect_uri=raw_redirect.strip() if raw_redirect and raw_redirect.strip() else None,
+            oidc_post_logout_redirect_uri=(
+                raw_post_logout.strip() if raw_post_logout and raw_post_logout.strip() else None
+            ),
+            oidc_audience=raw_audience.strip() if raw_audience and raw_audience.strip() else None,
+            oidc_allowed_algorithms=_parse_csv(algs_raw) or ("RS256", "ES256"),
+            oidc_mfa_required=_parse_bool(
+                source.get("JYXIA_OIDC_MFA_REQUIRED") or source.get("OIDC_MFA_REQUIRED"),
+                default=True,
+                field_name="JYXIA_OIDC_MFA_REQUIRED",
+            ),
+            oidc_allowed_acr=_parse_csv(acr_raw) or ("urn:jyxia:loa:mfa", "2", "aal2"),
+            oidc_allowed_amr=_parse_csv(amr_raw, lowercase=True)
+            or ("otp", "totp", "webauthn", "hwk", "mfa"),
+            oidc_require_both_acr_and_amr=_parse_bool(
+                source.get("JYXIA_OIDC_REQUIRE_BOTH_ACR_AND_AMR"),
+                default=True,
+                field_name="JYXIA_OIDC_REQUIRE_BOTH_ACR_AND_AMR",
+            ),
+            oidc_max_auth_age_seconds=_parse_int(
+                source.get("JYXIA_OIDC_MAX_AUTH_AGE_SECONDS"),
+                default=3600,
+                field_name="JYXIA_OIDC_MAX_AUTH_AGE_SECONDS",
+            ),
+            oidc_clock_skew_seconds=_parse_int(
+                source.get("JYXIA_OIDC_CLOCK_SKEW_SECONDS"),
+                default=30,
+                field_name="JYXIA_OIDC_CLOCK_SKEW_SECONDS",
+            ),
+            oidc_http_timeout_seconds=_parse_float(
+                source.get("JYXIA_OIDC_HTTP_TIMEOUT_SECONDS"),
+                default=5.0,
+                field_name="JYXIA_OIDC_HTTP_TIMEOUT_SECONDS",
+            ),
+            oidc_jwks_cache_ttl_seconds=_parse_int(
+                source.get("JYXIA_OIDC_JWKS_CACHE_TTL_SECONDS"),
+                default=300,
+                field_name="JYXIA_OIDC_JWKS_CACHE_TTL_SECONDS",
+            ),
+            oidc_jwks_refresh_cooldown_seconds=_parse_int(
+                source.get("JYXIA_OIDC_JWKS_REFRESH_COOLDOWN_SECONDS"),
+                default=15,
+                field_name="JYXIA_OIDC_JWKS_REFRESH_COOLDOWN_SECONDS",
+            ),
+            oidc_dns_pin_ttl_seconds=_parse_int(
+                source.get("JYXIA_OIDC_DNS_PIN_TTL_SECONDS"),
+                default=120,
+                field_name="JYXIA_OIDC_DNS_PIN_TTL_SECONDS",
+            ),
+            oidc_allow_http_dev=_parse_bool(
+                source.get("JYXIA_OIDC_ALLOW_HTTP_DEV"),
+                default=False,
+                field_name="JYXIA_OIDC_ALLOW_HTTP_DEV",
+            ),
+            auth_rate_limit_enabled=_parse_bool(
+                source.get("JYXIA_AUTH_RATE_LIMIT_ENABLED"),
+                default=True,
+                field_name="JYXIA_AUTH_RATE_LIMIT_ENABLED",
+            ),
+            auth_rate_limit_max_requests=_parse_int(
+                source.get("JYXIA_AUTH_RATE_LIMIT_MAX_REQUESTS"),
+                default=30,
+                field_name="JYXIA_AUTH_RATE_LIMIT_MAX_REQUESTS",
+            ),
+            auth_rate_limit_window_seconds=_parse_int(
+                source.get("JYXIA_AUTH_RATE_LIMIT_WINDOW_SECONDS"),
+                default=60,
+                field_name="JYXIA_AUTH_RATE_LIMIT_WINDOW_SECONDS",
+            ),
+            trusted_proxy_ips=_parse_csv(source.get("JYXIA_TRUSTED_PROXY_IPS")),
+            session_secret=(
+                (source.get("JYXIA_SESSION_SECRET") or "").strip()
+                if env_name in {"production", "staging"}
+                else (
+                    source.get("JYXIA_SESSION_SECRET") or _DEFAULT_DEV_SESSION_SECRET
+                ).strip()
+            ),
+            csrf_secret=(
+                (source.get("JYXIA_CSRF_SECRET") or source.get("CSRF_SECRET") or "").strip()
+                if env_name in {"production", "staging"}
+                else (
+                    source.get("JYXIA_CSRF_SECRET")
+                    or source.get("CSRF_SECRET")
+                    or _DEFAULT_DEV_CSRF_SECRET
+                ).strip()
+            ),
+            session_cookie_secure=_parse_bool(
+                source.get("JYXIA_SESSION_COOKIE_SECURE") or source.get("SESSION_COOKIE_SECURE"),
+                default=default_secure_cookie,
+                field_name="JYXIA_SESSION_COOKIE_SECURE",
+            ),
+            session_idle_timeout_seconds=_parse_int(
+                source.get("JYXIA_SESSION_IDLE_TIMEOUT_SECONDS")
+                or source.get("SESSION_IDLE_TIMEOUT"),
+                default=1800,
+                field_name="JYXIA_SESSION_IDLE_TIMEOUT_SECONDS",
+            ),
+            session_absolute_timeout_seconds=_parse_int(
+                source.get("JYXIA_SESSION_ABSOLUTE_TIMEOUT_SECONDS")
+                or source.get("SESSION_ABSOLUTE_TIMEOUT"),
+                default=28800,
+                field_name="JYXIA_SESSION_ABSOLUTE_TIMEOUT_SECONDS",
+            ),
+        )
+    except ValidationError as exc:
+        raise ConfigurationError(
+            f"Invalid JYXIA backend configuration: {_format_sanitized_validation_error(exc)}"
+        ) from None
+
+    if strict_database and not settings.database_url:
+        raise ConfigurationError("JYXIA_DATABASE_URL must be configured when strict_database=True.")
+    return settings
+
+
+def load_worker_settings(
+    environ: Mapping[str, str] | None = None,
+) -> Settings:
+    """Build and validate worker-scoped Settings without requiring API/OIDC/session secrets."""
+    source = os.environ if environ is None else environ
+    raw_db = source.get("JYXIA_DATABASE_URL") or source.get("APP_DATABASE_URL")
+    raw_wdb = source.get("JYXIA_WORKER_DATABASE_URL") or source.get("WORKER_DATABASE_URL")
+    raw_mig_db = source.get("JYXIA_MIGRATION_DATABASE_URL") or source.get("MIGRATION_DATABASE_URL")
+    env_name = (source.get("JYXIA_ENV") or "development").strip().lower()
+    raw_hb = source.get("JYXIA_WORKER_HEARTBEAT_PATH")
+
+    try:
+        return Settings(
+            app_name=(source.get("JYXIA_APP_NAME") or APP_NAME).strip(),
+            env=env_name,  # type: ignore[arg-type]
+            runtime_role="worker",
+            debug=_parse_bool(source.get("JYXIA_DEBUG"), default=False, field_name="JYXIA_DEBUG"),
+            log_level=(source.get("JYXIA_LOG_LEVEL") or "INFO").strip().upper(),  # type: ignore[arg-type]
+            database_url=(
+                raw_db.strip()
+                if env_name in {"development", "test"} and raw_db and raw_db.strip()
+                else None
+            ),
+            worker_database_url=raw_wdb.strip() if raw_wdb and raw_wdb.strip() else None,
+            migration_database_url=raw_mig_db.strip() if raw_mig_db and raw_mig_db.strip() else None,
+            storage_root=(
+                source.get("JYXIA_STORAGE_ROOT") or "../JYXIA_LOCAL_WORK/synthetic_storage"
+            ).strip(),
+            allow_local_synthetic_storage=_parse_bool(
+                source.get("JYXIA_ALLOW_LOCAL_SYNTHETIC_STORAGE"),
+                default=env_name in {"development", "test"},
                 field_name="JYXIA_ALLOW_LOCAL_SYNTHETIC_STORAGE",
             ),
             max_document_bytes=_parse_int(
@@ -659,87 +1024,20 @@ def load_settings(
                 default=DEFAULT_PDF_MAX_COMPLEXITY_OBJECTS,
                 field_name="JYXIA_PDF_MAX_COMPLEXITY_OBJECTS",
             ),
-            app_base_url=(source.get("JYXIA_APP_BASE_URL") or "http://127.0.0.1:8000").strip().rstrip("/"),
-            cors_allowed_origins=_parse_csv(source.get("JYXIA_CORS_ALLOWED_ORIGINS")),
-            oidc_enabled=_parse_bool(
-                source.get("JYXIA_OIDC_ENABLED"),
-                default=False,
-                field_name="JYXIA_OIDC_ENABLED",
-            ),
-            oidc_issuer=raw_issuer.strip().rstrip("/") if raw_issuer and raw_issuer.strip() else None,
-            oidc_client_id=raw_client.strip() if raw_client and raw_client.strip() else None,
-            oidc_client_secret=raw_secret.strip() if raw_secret and raw_secret.strip() else None,
-            oidc_redirect_uri=raw_redirect.strip() if raw_redirect and raw_redirect.strip() else None,
-            oidc_post_logout_redirect_uri=(
-                raw_post_logout.strip() if raw_post_logout and raw_post_logout.strip() else None
-            ),
-            oidc_audience=raw_audience.strip() if raw_audience and raw_audience.strip() else None,
-            oidc_allowed_algorithms=_parse_csv(algs_raw) or ("RS256", "ES256"),
-            oidc_mfa_required=_parse_bool(
-                source.get("JYXIA_OIDC_MFA_REQUIRED") or source.get("OIDC_MFA_REQUIRED"),
+            worker_pdf_subprocess_isolation=_parse_bool(
+                source.get("JYXIA_WORKER_PDF_SUBPROCESS_ISOLATION"),
                 default=True,
-                field_name="JYXIA_OIDC_MFA_REQUIRED",
+                field_name="JYXIA_WORKER_PDF_SUBPROCESS_ISOLATION",
             ),
-            oidc_allowed_acr=_parse_csv(acr_raw) or ("urn:jyxia:loa:mfa", "2", "aal2"),
-            oidc_allowed_amr=_parse_csv(amr_raw, lowercase=True)
-            or ("otp", "totp", "webauthn", "hwk", "mfa"),
-            oidc_require_both_acr_and_amr=_parse_bool(
-                source.get("JYXIA_OIDC_REQUIRE_BOTH_ACR_AND_AMR"),
-                default=True,
-                field_name="JYXIA_OIDC_REQUIRE_BOTH_ACR_AND_AMR",
+            pdf_subprocess_max_memory_mb=_parse_int(
+                source.get("JYXIA_PDF_SUBPROCESS_MAX_MEMORY_MB"),
+                default=512,
+                field_name="JYXIA_PDF_SUBPROCESS_MAX_MEMORY_MB",
             ),
-            oidc_max_auth_age_seconds=_parse_int(
-                source.get("JYXIA_OIDC_MAX_AUTH_AGE_SECONDS"),
-                default=3600,
-                field_name="JYXIA_OIDC_MAX_AUTH_AGE_SECONDS",
-            ),
-            oidc_clock_skew_seconds=_parse_int(
-                source.get("JYXIA_OIDC_CLOCK_SKEW_SECONDS"),
-                default=30,
-                field_name="JYXIA_OIDC_CLOCK_SKEW_SECONDS",
-            ),
-            oidc_allow_http_dev=_parse_bool(
-                source.get("JYXIA_OIDC_ALLOW_HTTP_DEV"),
-                default=False,
-                field_name="JYXIA_OIDC_ALLOW_HTTP_DEV",
-            ),
-            session_secret=(
-                (source.get("JYXIA_SESSION_SECRET") or "").strip()
-                if env_name in {"production", "staging"}
-                else (
-                    source.get("JYXIA_SESSION_SECRET") or _DEFAULT_DEV_SESSION_SECRET
-                ).strip()
-            ),
-            csrf_secret=(
-                (source.get("JYXIA_CSRF_SECRET") or source.get("CSRF_SECRET") or "").strip()
-                if env_name in {"production", "staging"}
-                else (
-                    source.get("JYXIA_CSRF_SECRET")
-                    or source.get("CSRF_SECRET")
-                    or _DEFAULT_DEV_CSRF_SECRET
-                ).strip()
-            ),
-            session_cookie_secure=_parse_bool(
-                source.get("JYXIA_SESSION_COOKIE_SECURE") or source.get("SESSION_COOKIE_SECURE"),
-                default=default_secure_cookie,
-                field_name="JYXIA_SESSION_COOKIE_SECURE",
-            ),
-            session_idle_timeout_seconds=_parse_int(
-                source.get("JYXIA_SESSION_IDLE_TIMEOUT_SECONDS")
-                or source.get("SESSION_IDLE_TIMEOUT"),
-                default=1800,
-                field_name="JYXIA_SESSION_IDLE_TIMEOUT_SECONDS",
-            ),
-            session_absolute_timeout_seconds=_parse_int(
-                source.get("JYXIA_SESSION_ABSOLUTE_TIMEOUT_SECONDS")
-                or source.get("SESSION_ABSOLUTE_TIMEOUT"),
-                default=28800,
-                field_name="JYXIA_SESSION_ABSOLUTE_TIMEOUT_SECONDS",
-            ),
+            worker_heartbeat_path=raw_hb.strip() if raw_hb and raw_hb.strip() else None,
+            oidc_enabled=False,
         )
     except ValidationError as exc:
-        raise ConfigurationError(f"Invalid JYXIA backend configuration: {exc}") from exc
-
-    if strict_database and not settings.database_url:
-        raise ConfigurationError("JYXIA_DATABASE_URL must be configured when strict_database=True.")
-    return settings
+        raise ConfigurationError(
+            f"Invalid JYXIA worker configuration: {_format_sanitized_validation_error(exc)}"
+        ) from None

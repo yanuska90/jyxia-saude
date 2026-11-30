@@ -61,10 +61,25 @@ def apply_pg_rls_context(
     *,
     organization_id: str | None = None,
     user_id: str | None = None,
+    session_token_hash: str | None = None,
 ) -> None:
     """Bind transaction-local PostgreSQL session GUCs used by Row-Level Security policies."""
     bind = session.get_bind()
     if bind is None or bind.dialect.name != "postgresql":
+        return
+    if session_token_hash is not None:
+        session.execute(
+            text(
+                "SELECT set_config('app.current_organization_id', :org_id, true), "
+                "set_config('app.current_user_id', :user_id, true), "
+                "set_config('app.current_session_token_hash', :sess_hash, true)"
+            ),
+            {
+                "org_id": organization_id or "",
+                "user_id": user_id or "",
+                "sess_hash": session_token_hash,
+            },
+        )
         return
     session.execute(
         text(

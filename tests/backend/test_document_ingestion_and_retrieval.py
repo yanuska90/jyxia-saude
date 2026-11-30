@@ -4,11 +4,11 @@ controlled synthetic storage, RBAC matrix, multi-tenant isolation, idempotency, 
 
 from __future__ import annotations
 
-from datetime import timedelta
 import hashlib
 import json
 from pathlib import Path
 import struct
+import time
 from urllib.parse import parse_qs, urlparse
 import zlib
 
@@ -196,7 +196,7 @@ def _seed_two_tenants_and_roles(
 
 
 def test_document_upload_authentication_csrf_and_session_states(
-    migrated_engine, tmp_path: Path
+    migrated_engine, app_engine, auth_engine, tmp_path: Path
 ) -> None:
     """13.1: Verify BFF session, MFA, expiry, revocation, CSRF, user suspension, and membership checks."""
     idp = MockOidcProviderState()
@@ -208,7 +208,8 @@ def test_document_upload_authentication_csrf_and_session_states(
 
     app = create_app(
         settings,
-        engine=migrated_engine,
+        engine=app_engine,
+        auth_engine=auth_engine,
         oidc_adapter=StandardOidcProviderAdapter(settings, transport=idp.transport()),
         storage=storage,
     )
@@ -294,15 +295,13 @@ def test_document_upload_authentication_csrf_and_session_states(
         try:
             s_row = db.get(AuthSession, sess_id)
             assert s_row is not None
-            past_created = utc_now() - timedelta(minutes=45)
-            s_row.created_at = past_created
-            s_row.mfa_verified_at = past_created
-            s_row.oidc_auth_time = past_created
-            s_row.last_seen_at = past_created
-            s_row.idle_expires_at = utc_now() - timedelta(minutes=5)
+            # Keep immutable created_at untouched (trg_auth_sessions_immutable_core) while satisfying
+            # idle_expires_at >= created_at and making the session immediately expired.
+            s_row.idle_expires_at = s_row.created_at
             db.commit()
         finally:
             db.close()
+        time.sleep(0.02)
 
         assert (
             client.post(
@@ -398,7 +397,7 @@ def test_document_upload_authentication_csrf_and_session_states(
 
 
 def test_document_upload_and_retrieval_five_role_rbac_matrix(
-    migrated_engine, tmp_path: Path
+    migrated_engine, app_engine, auth_engine, tmp_path: Path
 ) -> None:
     """13.2: Verify exact RBAC permissions for all 5 roles at both route and service layers."""
     idp = MockOidcProviderState()
@@ -410,7 +409,8 @@ def test_document_upload_and_retrieval_five_role_rbac_matrix(
 
     app = create_app(
         settings,
-        engine=migrated_engine,
+        engine=app_engine,
+        auth_engine=auth_engine,
         oidc_adapter=StandardOidcProviderAdapter(settings, transport=idp.transport()),
         storage=storage,
     )
@@ -518,7 +518,7 @@ def test_document_upload_and_retrieval_five_role_rbac_matrix(
 
 
 def test_document_multitenant_isolation_and_cross_version_blocking(
-    migrated_engine, tmp_path: Path
+    migrated_engine, app_engine, auth_engine, tmp_path: Path
 ) -> None:
     """13.3: Verify zero cross-tenant upload, metadata listing, or binary content retrieval."""
     idp = MockOidcProviderState()
@@ -530,7 +530,8 @@ def test_document_multitenant_isolation_and_cross_version_blocking(
 
     app = create_app(
         settings,
-        engine=migrated_engine,
+        engine=app_engine,
+        auth_engine=auth_engine,
         oidc_adapter=StandardOidcProviderAdapter(settings, transport=idp.transport()),
         storage=storage,
     )
@@ -675,7 +676,7 @@ def test_document_multitenant_isolation_and_cross_version_blocking(
 
 
 def test_document_file_validation_streaming_limits_and_failure_compensation(
-    migrated_engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    migrated_engine, app_engine, auth_engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """13.4 & 13.5: Verify format/structure validation, streaming size limit, and zero orphan files on DB failure."""
     idp = MockOidcProviderState()
@@ -688,7 +689,8 @@ def test_document_file_validation_streaming_limits_and_failure_compensation(
 
     app = create_app(
         settings,
-        engine=migrated_engine,
+        engine=app_engine,
+        auth_engine=auth_engine,
         oidc_adapter=StandardOidcProviderAdapter(settings, transport=idp.transport()),
         storage=storage,
     )
@@ -872,7 +874,8 @@ def test_document_file_validation_streaming_limits_and_failure_compensation(
     disabled_storage = LocalControlledSyntheticStorage(storage_dir, enabled=False, max_bytes=4096)
     app_disabled = create_app(
         settings,
-        engine=migrated_engine,
+        engine=app_engine,
+        auth_engine=auth_engine,
         oidc_adapter=StandardOidcProviderAdapter(settings, transport=idp.transport()),
         storage=disabled_storage,
     )
@@ -893,7 +896,7 @@ def test_document_file_validation_streaming_limits_and_failure_compensation(
 
 
 def test_document_upload_idempotency_audit_trail_and_version_immutability(
-    migrated_engine, tmp_path: Path
+    migrated_engine, app_engine, auth_engine, tmp_path: Path
 ) -> None:
     """13.6 & 13.7: Verify Idempotency-Key replay, conflict rejection, audit trail, and version immutability."""
     idp = MockOidcProviderState()
@@ -905,7 +908,8 @@ def test_document_upload_idempotency_audit_trail_and_version_immutability(
 
     app = create_app(
         settings,
-        engine=migrated_engine,
+        engine=app_engine,
+        auth_engine=auth_engine,
         oidc_adapter=StandardOidcProviderAdapter(settings, transport=idp.transport()),
         storage=storage,
     )

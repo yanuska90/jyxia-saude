@@ -185,5 +185,57 @@ class HumanReviewAction(StrEnum):
     ABSTENTION_REVIEW = "abstention_review"
 
 
+COMPLETING_HUMAN_REVIEW_ACTIONS: frozenset[str] = frozenset(
+    {
+        HumanReviewAction.OBSERVED.value,
+        HumanReviewAction.CASE_LINK_CONFIRMATION.value,
+        HumanReviewAction.REPLACEMENT_CONFIRMATION.value,
+    }
+)
+
+BLOCKING_HUMAN_REVIEW_ACTIONS: frozenset[str] = frozenset(
+    {
+        HumanReviewAction.NOT_OBSERVED.value,
+        HumanReviewAction.DATE_CORRECTION.value,
+    }
+)
+
+
+def is_version_human_review_completed(action_types: set[str] | frozenset[str] | list[str] | tuple[str, ...]) -> bool:
+    """Return True only when a document version has affirmative confirmation and zero negative/correction blocks."""
+    normalized = {str(a).strip() for a in action_types if a is not None}
+    if not normalized:
+        return False
+    if normalized & BLOCKING_HUMAN_REVIEW_ACTIONS:
+        return False
+    return bool(normalized & COMPLETING_HUMAN_REVIEW_ACTIONS)
+
+
+def version_has_blocking_human_review(action_types: set[str] | frozenset[str] | list[str] | tuple[str, ...]) -> bool:
+    """Return True when a document version carries an unresolved negative or date-correction human review."""
+    normalized = {str(a).strip() for a in action_types if a is not None}
+    return bool(normalized & BLOCKING_HUMAN_REVIEW_ACTIONS)
+
+
+CANONICAL_LATERALITY_MAP: dict[str, tuple[str, str]] = {
+    "od": ("OD", "Olho Direito (OD)"),
+    "olho direito": ("OD", "Olho Direito (OD)"),
+    "olho direito (od)": ("OD", "Olho Direito (OD)"),
+    "oe": ("OE", "Olho Esquerdo (OE)"),
+    "olho esquerdo": ("OE", "Olho Esquerdo (OE)"),
+    "olho esquerdo (oe)": ("OE", "Olho Esquerdo (OE)"),
+    "ao": ("AO", "Bilateral (AO)"),
+    "bilateral": ("AO", "Bilateral (AO)"),
+    "ambos os olhos": ("AO", "Bilateral (AO)"),
+    "ambos olhos": ("AO", "Bilateral (AO)"),
+    "ao (ambos os olhos)": ("AO", "Bilateral (AO)"),
+    "od e oe": ("AO", "Bilateral (AO)"),
+    "na": ("NA", "Nao aplicavel"),
+    "n/a": ("NA", "Nao aplicavel"),
+    "nao aplicavel": ("NA", "Nao aplicavel"),
+    "nao se aplica": ("NA", "Nao aplicavel"),
+}
+
+
 class StorageDriver(StrEnum):
     LOCAL_CONTROLLED_SYNTHETIC = "local_controlled_synthetic"

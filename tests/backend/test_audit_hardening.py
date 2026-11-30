@@ -4,17 +4,18 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.constants import OrganizationRole
 from app.db.session import create_session_factory
 from app.models.entities import AUDIT_SCHEMA_VERSION, AuditEvent
+from app.repositories.identity import IdentityAndSessionRepository
 from app.repositories.institutional import (
     AuditPayloadError,
     compute_audit_event_hash,
@@ -125,7 +126,7 @@ def test_audit_direct_sql_update_and_delete_blocked_by_db_triggers(
     db_session.rollback()
 
     # Raw SQL UPDATE and DELETE bypassing ORM must be rejected by DB triggers!
-    with pytest.raises((IntegrityError, OperationalError, Exception)) as upd_exc:
+    with pytest.raises(SQLAlchemyError) as upd_exc:
         with migrated_engine.begin() as conn:
             conn.execute(
                 text("UPDATE audit_events SET event_type = 'sql.tampered' WHERE id = :id"),
@@ -133,7 +134,7 @@ def test_audit_direct_sql_update_and_delete_blocked_by_db_triggers(
             )
     assert "append-only" in str(upd_exc.value).lower()
 
-    with pytest.raises((IntegrityError, OperationalError, Exception)) as del_exc:
+    with pytest.raises(SQLAlchemyError) as del_exc:
         with migrated_engine.begin() as conn:
             conn.execute(text("DELETE FROM audit_events WHERE id = :id"), {"id": row.id})
     assert "append-only" in str(del_exc.value).lower()
@@ -159,42 +160,130 @@ def test_audit_direct_sql_update_and_delete_blocked_by_db_triggers(
     assert InstitutionalService.verify_audit_chain(db_session, ctx) is True
 
 
-def test_audit_concurrent_appends_single_and_multi_tenant_stay_linear(migrated_engine) -> None:
-    session_factory = create_session_factory(migrated_engine)
-    with session_factory() as setup_session:
+def test_audit_concurrent_appends_single_and_multi_tenant_stay_linear(
+    migrated_engine, app_engine
+) -> None:
+    owner_factory = create_session_factory(migrated_engine)
+    app_factory = create_session_factory(app_engine)
+    now_utc = datetime.now(timezone.utc)
+    sess_hash_a = "1a" * 32
+    sess_hash_b = "2b" * 32
+
+    with owner_factory() as setup_session:
         org_a = InstitutionalService.create_organization(
             setup_session, OrganizationCreateInput(slug="conc-org-a", name="Concurrent A")
         )
         org_b = InstitutionalService.create_organization(
             setup_session, OrganizationCreateInput(slug="conc-org-b", name="Concurrent B")
         )
+        user_a = InstitutionalService.create_user(
+            setup_session, UserCreateInput(email="conc.a@jyxia.local", display_name="Conc A")
+        )
+        user_b = InstitutionalService.create_user(
+            setup_session, UserCreateInput(email="conc.b@jyxia.local", display_name="Conc B")
+        )
+        InstitutionalService.assign_membership(
+            setup_session,
+            TenantContext(organization_id=org_a.id),
+            MembershipAssignInput(user_id=user_a.id, role=OrganizationRole.ORG_ADMIN),
+        )
+        InstitutionalService.assign_membership(
+            setup_session,
+            TenantContext(organization_id=org_b.id),
+            MembershipAssignInput(user_id=user_b.id, role=OrganizationRole.ORG_ADMIN),
+        )
+        ext_a = IdentityAndSessionRepository.bind_external_identity(
+            setup_session,
+            user_id=user_a.id,
+            issuer="https://idp.jyxia.local/realms/conc",
+            subject="sub-conc-a",
+            email_at_binding=user_a.email,
+        )
+        ext_b = IdentityAndSessionRepository.bind_external_identity(
+            setup_session,
+            user_id=user_b.id,
+            issuer="https://idp.jyxia.local/realms/conc",
+            subject="sub-conc-b",
+            email_at_binding=user_b.email,
+        )
+        IdentityAndSessionRepository.create_auth_session(
+            setup_session,
+            user_id=user_a.id,
+            external_identity_id=ext_a.id,
+            active_organization_id=org_a.id,
+            session_token_hash=sess_hash_a,
+            csrf_token_hash="ca" * 32,
+            auth_method="oidc_pkce_mfa",
+            acr="urn:jyxia:loa:mfa",
+            amr_json=["pwd", "otp"],
+            mfa_verified_at=now_utc,
+            oidc_auth_time=now_utc,
+            idle_expires_at=now_utc + timedelta(minutes=30),
+            absolute_expires_at=now_utc + timedelta(hours=8),
+            now=now_utc,
+        )
+        IdentityAndSessionRepository.create_auth_session(
+            setup_session,
+            user_id=user_b.id,
+            external_identity_id=ext_b.id,
+            active_organization_id=org_b.id,
+            session_token_hash=sess_hash_b,
+            csrf_token_hash="cb" * 32,
+            auth_method="oidc_pkce_mfa",
+            acr="urn:jyxia:loa:mfa",
+            amr_json=["pwd", "otp"],
+            mfa_verified_at=now_utc,
+            oidc_auth_time=now_utc,
+            idle_expires_at=now_utc + timedelta(minutes=30),
+            absolute_expires_at=now_utc + timedelta(hours=8),
+            now=now_utc,
+        )
         setup_session.commit()
         org_a_id, org_b_id = org_a.id, org_b.id
+        user_a_id, user_b_id = user_a.id, user_b.id
 
-    def _worker(org_id: str, idx: int) -> None:
+    def _worker(org_id: str, actor_id: str, sess_hash: str, idx: int) -> None:
         InstitutionalService.append_audit_event_atomic(
-            session_factory,
-            TenantContext(organization_id=org_id),
+            app_factory,
+            TenantContext(
+                organization_id=org_id,
+                actor_user_id=actor_id,
+                session_token_hash=sess_hash,
+                source="authenticated_request",
+            ),
             event_type="concurrent.probe",
             target_entity_type="organization",
             target_entity_id=org_id,
             payload_json={"worker_idx": idx},
         )
 
-    tasks = [(org_a_id, i) for i in range(8)] + [(org_b_id, i) for i in range(6)]
+    tasks = [(org_a_id, user_a_id, sess_hash_a, i) for i in range(8)] + [
+        (org_b_id, user_b_id, sess_hash_b, i) for i in range(6)
+    ]
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(_worker, oid, idx) for oid, idx in tasks]
+        futures = [pool.submit(_worker, oid, uid, sh, idx) for oid, uid, sh, idx in tasks]
         for fut in futures:
             fut.result()
 
-    with session_factory() as verify_session:
-        ctx_a = TenantContext(organization_id=org_a_id)
-        ctx_b = TenantContext(organization_id=org_b_id)
+    with app_factory() as verify_session:
+        ctx_a = TenantContext(
+            organization_id=org_a_id,
+            actor_user_id=user_a_id,
+            session_token_hash=sess_hash_a,
+            source="authenticated_request",
+        )
+        ctx_b = TenantContext(
+            organization_id=org_b_id,
+            actor_user_id=user_b_id,
+            session_token_hash=sess_hash_b,
+            source="authenticated_request",
+        )
         events_a = InstitutionalService.list_audit_events(verify_session, ctx_a)
         events_b = InstitutionalService.list_audit_events(verify_session, ctx_b)
 
-        assert [e.sequence_number for e in events_a] == list(range(1, 9))
-        assert [e.sequence_number for e in events_b] == list(range(1, 7))
+        # 1 membership.assigned seed event + 8 concurrent events = 9 (Org A); 1 + 6 = 7 (Org B)
+        assert [e.sequence_number for e in events_a] == list(range(1, 10))
+        assert [e.sequence_number for e in events_b] == list(range(1, 8))
         assert InstitutionalService.verify_audit_chain_detailed(verify_session, ctx_a).valid is True
         assert InstitutionalService.verify_audit_chain_detailed(verify_session, ctx_b).valid is True
 

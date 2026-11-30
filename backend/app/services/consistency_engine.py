@@ -20,6 +20,7 @@ from app.core.constants import (
     ACTIVE_PROCESSING_STATUSES,
     AxisName,
     AxisStatus,
+    CANONICAL_LATERALITY_MAP,
     CaseReadinessState,
     DEFAULT_CONSISTENCY_ENGINE_NAME,
     DEFAULT_CONSISTENCY_ENGINE_VERSION,
@@ -27,6 +28,8 @@ from app.core.constants import (
     DEFAULT_CONSISTENCY_TEMPORALITY_MAX_AGE_DAYS,
     ExtractedFieldStatus,
     ProcessingStatus,
+    is_version_human_review_completed,
+    version_has_blocking_human_review,
 )
 
 _TYPED_SYN_ID_RE = re.compile(r"^SYN-[A-Z0-9]+(?:-[A-Z0-9]+)*$", re.IGNORECASE)
@@ -35,17 +38,7 @@ _TYPED_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
-_CANONICAL_LATERALITY_MAP: dict[str, tuple[str, str]] = {
-    "od": ("OD", "Olho Direito (OD)"),
-    "oe": ("OE", "Olho Esquerdo (OE)"),
-    "ao": ("AO", "Bilateral (AO)"),
-    "bilateral": ("AO", "Bilateral (AO)"),
-    "ambos os olhos": ("AO", "Bilateral (AO)"),
-    "na": ("NA", "Nao aplicavel"),
-    "nao aplicavel": ("NA", "Nao aplicavel"),
-    "nao se aplica": ("NA", "Nao aplicavel"),
-    "n/a": ("NA", "Nao aplicavel"),
-}
+_CANONICAL_LATERALITY_MAP: dict[str, tuple[str, str]] = CANONICAL_LATERALITY_MAP
 
 _CLINICAL_OUT_OF_SCOPE_NOTICE = (
     "JYXIA realiza apenas conferencia documental administrativa deterministica; "
@@ -707,6 +700,16 @@ def _prepare_contexts(
                 "extract_readable": current_ver.extraction_readable,
                 "extraction_state": ext_state,
                 "quarantined": doc.quarantined,
+                "human_review_ids": [r.review_id for r in current_ver.human_reviews],
+                "human_reviews": [
+                    {
+                        "review_id": r.review_id,
+                        "action_type": r.action_type,
+                        "field_key": r.field_key,
+                        "policy_version": r.policy_version,
+                    }
+                    for r in current_ver.human_reviews
+                ],
                 "comparable": ext_state == "ready" and not invalid_reasons,
                 "exclusion_reason": (
                     invalid_reasons[0]
@@ -1053,9 +1056,9 @@ def _evaluate_identity_axis(
     if untyped_ids or abstained_id_fields or abstained_births:
         limitations.append("UNTYPED_OR_UNPARSED_IDENTITY_FIELD")
         for _, f_item in abstained_id_fields + abstained_births:
-            r_code = f_item.metadata_json.get("reason_code")
-            if r_code:
-                limitations.append(f"IDENTITY_ABSTENTION_REASON:{r_code}")
+            id_reason_code = f_item.metadata_json.get("reason_code")
+            if isinstance(id_reason_code, str) and id_reason_code:
+                limitations.append(f"IDENTITY_ABSTENTION_REASON:{id_reason_code}")
         return _build_axis_result(
             axis=axis,
             status=AxisStatus.ABSTENCAO,
@@ -1562,9 +1565,9 @@ def _evaluate_procedure_axis(
         )
 
     # All ready documents (>= 2) have procedure or (system + code), and none disagree.
-    has_code_match = len(code_with_sys_entries) >= 2 and len(codes_by_sys) == 1
-    has_desc_match = len(proc_desc_entries) == len(ready) and len(distinct_proc_descs) == 1
-    if not has_code_match and not has_desc_match:
+    has_full_code_match = len(code_with_sys_entries) == len(ready) and len(codes_by_sys) == 1
+    has_full_desc_match = len(proc_desc_entries) == len(ready) and len(distinct_proc_descs) == 1
+    if not has_full_code_match and not has_full_desc_match:
         return _build_axis_result(
             axis=axis,
             status=AxisStatus.PENDENTE,
@@ -1577,22 +1580,34 @@ def _evaluate_procedure_axis(
             engine_version=engine_version,
         )
 
-    if has_code_match and has_desc_match and len(code_with_sys_entries) == len(ready):
+    if has_full_code_match and has_full_desc_match:
         rule_code = "PROCEDURE_CODE_AND_DESCRIPTION_MATCH"
         just = (
             f"Descricao e codigo ({next(iter(codes_by_sys.keys()))}) coincidem exatamente nos {len(ready)} documentos."
         )
-    elif has_code_match and len(code_with_sys_entries) == len(ready):
+    elif has_full_code_match:
         rule_code = "PROCEDURE_CODE_EXACT_MATCH"
         just = (
             f"Codigo e sistema ({next(iter(codes_by_sys.keys()))}) coincidem nos {len(ready)} documentos."
         )
-    else:
+    elif has_full_desc_match:
         rule_code = "PROCEDURE_TEXTUAL_MATCH_NO_COMMON_CODE"
         limitations.append("CODE_NOT_PRESENT_IN_ALL_DOCUMENTS_TEXTUAL_ONLY")
         just = (
             f"Descricao textual de procedimento coincide exatamente apos normalizacao superficial nos "
             f"{len(ready)} documentos (sem equivalencia clinica)."
+        )
+    else:
+        return _build_axis_result(
+            axis=axis,
+            status=AxisStatus.PENDENTE,
+            rule_code="PROCEDURE_INCOMPLETE_ACROSS_DOCUMENTS",
+            justification="Dados de procedimento insuficientes em todos os documentos para confirmacao deterministica.",
+            fields_used=fields_used,
+            contexts=contexts,
+            items=items,
+            limitations=limitations,
+            engine_version=engine_version,
         )
 
     return _build_axis_result(
@@ -1631,8 +1646,10 @@ def _evaluate_laterality_axis(
     valid_lats: list[tuple[_ActiveVersionContext, ExtractedFieldInput, str]] = []
     missing_lat_docs: list[_ActiveVersionContext] = []
 
-    declared_canon = _parse_canonical_laterality(declared_laterality) if declared_laterality else None
-    if declared_laterality and declared_canon is None:
+    declared_raw = declared_laterality.strip() if isinstance(declared_laterality, str) else ""
+    declared_canon = _parse_canonical_laterality(declared_raw) if declared_raw else None
+    declared_unrecognized = bool(declared_raw) and declared_canon is None
+    if declared_unrecognized:
         limitations.append("UNRECOGNIZED_CASE_DECLARED_LATERALITY")
 
     for ctx in ready:
@@ -1669,7 +1686,7 @@ def _evaluate_laterality_axis(
             )
             continue
 
-        if l_field.status == ExtractedFieldStatus.EXTRACTED.value:
+        if l_field.status == ExtractedFieldStatus.EXTRACTED.value and not l_field.abstained:
             canon = _parse_canonical_laterality(l_field.normalized_value or l_field.raw_value)
             if canon is None:
                 abstained_lat.append((ctx, l_field))
@@ -1757,6 +1774,39 @@ def _evaluate_laterality_axis(
             status=AxisStatus.ABSTENCAO,
             rule_code="LATERALITY_INVALID_EVIDENCE",
             justification="Evidencia documental de lateralidade invalida impede avaliacao segura.",
+            fields_used=fields_used,
+            contexts=contexts,
+            items=items,
+            limitations=limitations,
+            engine_version=engine_version,
+        )
+
+    if declared_unrecognized:
+        items.append(
+            {
+                "document_id": None,
+                "document_version_id": None,
+                "source_label": "case_declared_laterality",
+                "field_key": "declared_laterality",
+                "raw_value": declared_laterality,
+                "normalized_value": None,
+                "value": declared_laterality,
+                "field_status": "case_metadata_unrecognized",
+                "evidence_id": None,
+                "page": None,
+                "page_number": None,
+                "bbox": None,
+                "role_in_comparison": "declared_case_context",
+            }
+        )
+        return _build_axis_result(
+            axis=axis,
+            status=AxisStatus.ABSTENCAO,
+            rule_code="LATERALITY_UNRECOGNIZED_CASE_DECLARATION",
+            justification=(
+                "Lateralidade declarada no cadastro do caso nao pertence a taxonomia canonica explicita; "
+                "sistema abstem-se sem ignorar a declaracao."
+            ),
             fields_used=fields_used,
             contexts=contexts,
             items=items,
@@ -1939,20 +1989,19 @@ def _evaluate_temporality_axis(
             continue
 
         if d_field.status == ExtractedFieldStatus.AMBIGUOUS.value:
-            for ev in _all_evs(ctx, d_field):
-                items.append(
-                    _make_comparison_item(
-                        ctx=ctx,
-                        field_key="issue_date",
-                        field_item=d_field,
-                        ev=ev,
-                        role_in_comparison="intra_document_ambiguous",
-                    )
+            for ev in _all_evs(ctx, d_field) or (None,):
+                amb_item = _make_comparison_item(
+                    ctx=ctx,
+                    field_key="issue_date",
+                    field_item=d_field,
+                    ev=ev,
+                    role_in_comparison="intra_document_ambiguous",
                 )
-            ambiguous_intra_dates.append(items[-1])
+                items.append(amb_item)
+                ambiguous_intra_dates.append(amb_item)
             continue
 
-        if d_field.status == ExtractedFieldStatus.EXTRACTED.value:
+        if d_field.status == ExtractedFieldStatus.EXTRACTED.value and not d_field.abstained:
             parsed_d = _parse_iso_date(d_field.normalized_value)
             if parsed_d is None:
                 for ev in _all_evs(ctx, d_field):
@@ -2328,10 +2377,16 @@ def evaluate_case_consistency(data: CaseConsistencyInput) -> CaseConsistencyResu
         AxisName.TEMPORALIDADE,
     )]
 
-    # Evaluate human review coverage without inferring missing reviews or clinical approval
-    pending_review_version_ids = [
-        c.version.version_id for c in active_contexts if len(c.version.human_reviews) == 0
-    ]
+    # Evaluate human review coverage without inferring missing reviews or clinical approval.
+    # Negative reviews ('not_observed') or discrepancy flags ('date_correction') NEVER promote a case to CONFERIDA.
+    pending_review_version_ids: list[str] = []
+    unresolved_review_version_ids: list[str] = []
+    for c in active_contexts:
+        rev_actions = [r.action_type for r in c.version.human_reviews]
+        if version_has_blocking_human_review(rev_actions):
+            unresolved_review_version_ids.append(c.version.version_id)
+        if not is_version_human_review_completed(rev_actions):
+            pending_review_version_ids.append(c.version.version_id)
     human_review_completed = bool(active_contexts) and len(pending_review_version_ids) == 0
     quarantined_doc_ids = [c.doc.document_id for c in active_contexts if c.doc.quarantined]
 
@@ -2340,6 +2395,8 @@ def evaluate_case_consistency(data: CaseConsistencyInput) -> CaseConsistencyResu
         "ABSENCE_OF_CONFLICT_DOES_NOT_PROVE_ABSENCE_OF_DOCUMENT_ERRORS",
         "AUTOMATED_EXECUTION_DOES_NOT_SUBSTITUTE_HUMAN_REVIEW",
     ]
+    if unresolved_review_version_ids:
+        global_limitations.append("NEGATIVE_HUMAN_REVIEW_OR_CORRECTION_UNRESOLVED")
     for ax_res in axes.values():
         global_limitations.extend(ax_res.limitations)
 
@@ -2385,6 +2442,7 @@ def evaluate_case_consistency(data: CaseConsistencyInput) -> CaseConsistencyResu
             "reviewed_versions_count": len(active_contexts) - len(pending_review_version_ids),
             "total_active_versions_count": len(active_contexts),
             "pending_review_version_ids": pending_review_version_ids,
+            "unresolved_review_version_ids": unresolved_review_version_ids,
         },
         "clinical_decision": {
             "out_of_scope": True,

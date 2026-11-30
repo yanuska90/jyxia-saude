@@ -328,7 +328,9 @@ def test_loopback_keycloak_http_client_transmits_secure_session_cookies_only_to_
     not os.environ.get("JYXIA_KEYCLOAK_E2E_URL", "").strip(),
     reason="Live Keycloak 26.8.2 instance (JYXIA_KEYCLOAK_E2E_URL) required for real IdP E2E.",
 )
-def test_real_keycloak_oidc_pkce_totp_mfa_and_pg_runtime_e2e(migrated_engine, app_engine) -> None:
+def test_real_keycloak_oidc_pkce_totp_mfa_and_pg_runtime_e2e(
+    migrated_engine, app_engine, auth_engine
+) -> None:
     kc_issuer = os.environ["JYXIA_KEYCLOAK_E2E_URL"].rstrip("/")
     client_id = os.environ["JYXIA_KEYCLOAK_CLIENT_ID"]
     client_secret = os.environ["JYXIA_KEYCLOAK_CLIENT_SECRET"]
@@ -406,6 +408,7 @@ def test_real_keycloak_oidc_pkce_totp_mfa_and_pg_runtime_e2e(migrated_engine, ap
     app = create_app(
         settings,
         engine=app_engine,
+        auth_engine=auth_engine,
         oidc_adapter=StandardOidcProviderAdapter(settings),
     )
 
@@ -516,6 +519,7 @@ def test_real_keycloak_oidc_pkce_totp_mfa_and_pg_runtime_e2e(migrated_engine, ap
     app_pwd_only = create_app(
         pwd_only_settings,
         engine=app_engine,
+        auth_engine=auth_engine,
         oidc_adapter=StandardOidcProviderAdapter(pwd_only_settings),
     )
     kc_http_3, kc_jar_3 = _new_loopback_keycloak_client()

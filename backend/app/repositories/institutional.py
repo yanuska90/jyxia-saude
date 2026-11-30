@@ -11,11 +11,11 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Protocol, TypeVar
 
 from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.constants import (
@@ -33,10 +33,11 @@ from app.core.constants import (
     OrganizationRole,
     ProcessingStatus,
     ProcessingStepType,
+    is_version_human_review_completed,
 )
 from app.core.logging import FORBIDDEN_LOG_KEYS, redact_sensitive_text
 from app.db.base import new_uuid, utc_now
-from app.db.session import apply_pg_identity_context, apply_pg_rls_context
+from app.db.session import apply_pg_rls_context
 from app.models.entities import (
     AUDIT_SCHEMA_VERSION,
     AuditEvent,
@@ -275,6 +276,21 @@ def verify_event_sequence(
     return AuditChainVerificationResult(valid=True, event_count=len(events))
 
 
+def _apply_tenant_rls_context(
+    session: Session,
+    ctx: TenantContext,
+    *,
+    user_id_override: str | None = None,
+) -> None:
+    """Bind transaction-local PostgreSQL tenant, actor, and authenticated session hash context."""
+    apply_pg_rls_context(
+        session,
+        organization_id=ctx.organization_id,
+        user_id=ctx.actor_user_id if ctx.actor_user_id is not None else user_id_override,
+        session_token_hash=ctx.session_token_hash,
+    )
+
+
 def _require_tenant_row(
     session: Session,
     model: type[ModelT],
@@ -282,11 +298,7 @@ def _require_tenant_row(
     record_id: str,
     label: str,
 ) -> ModelT:
-    apply_pg_rls_context(
-        session,
-        organization_id=ctx.organization_id,
-        user_id=ctx.actor_user_id,
-    )
+    _apply_tenant_rls_context(session, ctx)
     row = session.scalar(
         select(model).where(
             getattr(model, "id") == record_id,
@@ -339,9 +351,7 @@ class OrganizationRepository:
         user_id: str,
         role: str,
     ) -> OrganizationMembership:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         org = session.get(Organization, ctx.organization_id)
         if org is None:
             raise TenantScopeError(f"Organization '{ctx.organization_id}' does not exist.")
@@ -365,11 +375,7 @@ class OrganizationRepository:
     def get_active_membership(
         session: Session, ctx: TenantContext, *, user_id: str
     ) -> OrganizationMembership | None:
-        apply_pg_rls_context(
-            session,
-            organization_id=ctx.organization_id,
-            user_id=ctx.actor_user_id or user_id,
-        )
+        _apply_tenant_rls_context(session, ctx, user_id_override=user_id)
         return session.scalar(
             select(OrganizationMembership).where(
                 OrganizationMembership.organization_id == ctx.organization_id,
@@ -380,9 +386,7 @@ class OrganizationRepository:
 
     @staticmethod
     def list_memberships(session: Session, ctx: TenantContext) -> list[OrganizationMembership]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return list(
             session.scalars(
                 select(OrganizationMembership)
@@ -395,9 +399,7 @@ class OrganizationRepository:
     def list_memberships_with_users(
         session: Session, ctx: TenantContext
     ) -> list[tuple[OrganizationMembership, User]]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         rows = session.execute(
             select(OrganizationMembership, User)
             .join(User, User.id == OrganizationMembership.user_id)
@@ -421,9 +423,7 @@ class CaseAndDocumentRepository:
         declared_laterality: str | None,
         readiness_state: str,
     ) -> DocumentCase:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         case = DocumentCase(
             organization_id=ctx.organization_id,
             case_code=case_code,
@@ -441,9 +441,7 @@ class CaseAndDocumentRepository:
 
     @staticmethod
     def get_case(session: Session, ctx: TenantContext, case_id: str) -> DocumentCase | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return session.scalar(
             select(DocumentCase).where(
                 DocumentCase.id == case_id,
@@ -452,17 +450,50 @@ class CaseAndDocumentRepository:
         )
 
     @staticmethod
-    def list_cases(session: Session, ctx: TenantContext) -> list[DocumentCase]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
+    def list_cases(
+        session: Session,
+        ctx: TenantContext,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[DocumentCase]:
+        _apply_tenant_rls_context(session, ctx)
+        stmt = (
+            select(DocumentCase)
+            .where(DocumentCase.organization_id == ctx.organization_id)
+            .order_by(DocumentCase.created_at.asc(), DocumentCase.id.asc())
         )
-        return list(
-            session.scalars(
-                select(DocumentCase)
-                .where(DocumentCase.organization_id == ctx.organization_id)
-                .order_by(DocumentCase.created_at.asc())
+        if offset > 0:
+            stmt = stmt.offset(offset)
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        return list(session.scalars(stmt))
+
+    @staticmethod
+    def list_active_case_version_ids(
+        session: Session,
+        ctx: TenantContext,
+        *,
+        case_id: str,
+    ) -> list[str]:
+        """Return all active current DocumentVersion IDs for a case without pagination truncation."""
+        _apply_tenant_rls_context(session, ctx)
+        rows = session.scalars(
+            select(DocumentVersion.id)
+            .join(
+                Document,
+                (Document.organization_id == DocumentVersion.organization_id)
+                & (Document.id == DocumentVersion.document_id),
             )
+            .where(
+                Document.organization_id == ctx.organization_id,
+                Document.case_id == case_id,
+                Document.discarded_at.is_(None),
+                DocumentVersion.is_current.is_(True),
+            )
+            .order_by(Document.created_at.asc(), DocumentVersion.id.asc())
         )
+        return list(rows)
 
     @staticmethod
     def summarize_cases_operational_state(
@@ -471,9 +502,7 @@ class CaseAndDocumentRepository:
         *,
         cases: list[DocumentCase],
     ) -> dict[str, dict[str, Any]]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         if not cases:
             return {}
         case_ids = [c.id for c in cases]
@@ -525,40 +554,68 @@ class CaseAndDocumentRepository:
 
         if all_active_ver_ids:
             rev_rows = session.execute(
-                select(HumanReview.document_version_id, func.max(HumanReview.created_at))
+                select(
+                    HumanReview.document_version_id,
+                    HumanReview.action_type,
+                    HumanReview.created_at,
+                )
                 .where(
                     HumanReview.organization_id == ctx.organization_id,
                     HumanReview.document_version_id.in_(all_active_ver_ids),
                 )
-                .group_by(HumanReview.document_version_id)
             ).all()
-            reviewed_ver_dates = {vid: r_dt for vid, r_dt in rev_rows}
+            actions_by_ver: dict[str, set[str]] = defaultdict(set)
+            latest_rev_dt_by_ver: dict[str, datetime] = {}
+            for vid, r_action, r_dt in rev_rows:
+                actions_by_ver[vid].add(r_action)
+                if r_dt is not None and (
+                    vid not in latest_rev_dt_by_ver
+                    or _as_utc(r_dt) > _as_utc(latest_rev_dt_by_ver[vid])
+                ):
+                    latest_rev_dt_by_ver[vid] = r_dt
+
             for cid, entry in result.items():
                 active_vids = entry["_active_version_ids"]
-                matched = [vid for vid in active_vids if vid in reviewed_ver_dates]
-                entry["reviewed_active_versions_count"] = len(matched)
-                for vid in matched:
-                    r_dt = reviewed_ver_dates[vid]
+                completed_vids = [
+                    vid
+                    for vid in active_vids
+                    if is_version_human_review_completed(actions_by_ver.get(vid, set()))
+                ]
+                entry["reviewed_active_versions_count"] = len(completed_vids)
+                for vid in active_vids:
+                    r_dt = latest_rev_dt_by_ver.get(vid)
                     if r_dt is not None and _as_utc(r_dt) > _as_utc(entry["updated_at"]):
                         entry["updated_at"] = r_dt
 
+        resolved_case_col = func.coalesce(ProcessingRun.case_id, Document.case_id)
         run_rows = session.execute(
             select(
-                ProcessingRun.case_id,
+                resolved_case_col,
                 ProcessingRun.status,
+                ProcessingRun.result_json,
                 ProcessingRun.updated_at,
+            )
+            .outerjoin(
+                DocumentVersion,
+                (DocumentVersion.organization_id == ProcessingRun.organization_id)
+                & (DocumentVersion.id == ProcessingRun.document_version_id),
+            )
+            .outerjoin(
+                Document,
+                (Document.organization_id == DocumentVersion.organization_id)
+                & (Document.id == DocumentVersion.document_id),
             )
             .where(
                 ProcessingRun.organization_id == ctx.organization_id,
-                ProcessingRun.case_id.in_(case_ids),
+                resolved_case_col.in_(case_ids),
             )
             .order_by(ProcessingRun.created_at.asc(), ProcessingRun.id.asc())
         ).all()
-        runs_by_case: dict[str, list[str]] = {cid: [] for cid in case_ids}
-        for cid, r_status, r_upd in run_rows:
+        runs_by_case: dict[str, list[tuple[str, Any]]] = {cid: [] for cid in case_ids}
+        for cid, r_status, r_result, r_upd in run_rows:
             if cid is None or cid not in result:
                 continue
-            runs_by_case[cid].append(r_status)
+            runs_by_case[cid].append((r_status, r_result))
             if r_upd is not None and _as_utc(r_upd) > _as_utc(result[cid]["updated_at"]):
                 result[cid]["updated_at"] = r_upd
 
@@ -603,12 +660,17 @@ class CaseAndDocumentRepository:
                 entry["human_review_completed"] = True
                 entry["human_review_state"] = "completed"
 
-            statuses = runs_by_case.get(cid, [])
+            run_entries = runs_by_case.get(cid, [])
+            statuses = [s for s, _ in run_entries]
             if any(s in ACTIVE_PROCESSING_STATUSES for s in statuses):
                 entry["processing_status"] = "in_progress"
             elif any(s == ProcessingStatus.FAILED.value for s in statuses):
                 entry["processing_status"] = "failed"
-            elif any(s == ProcessingStatus.ABSTAINED.value for s in statuses):
+            elif any(
+                s == ProcessingStatus.ABSTAINED.value
+                or (isinstance(res_j, dict) and res_j.get("outcome") == "abstained")
+                for s, res_j in run_entries
+            ):
                 entry["processing_status"] = "abstained"
             elif statuses:
                 entry["processing_status"] = "completed"
@@ -626,7 +688,7 @@ class CaseAndDocumentRepository:
                     or a_readiness == "bloqueado"
                 )
                 entry["has_abstention"] = (
-                    a_outcome in ("abstencao", "abstention_required")
+                    a_outcome in ("abstencao", "abstained", "abstention_required")
                     or a_readiness == "abstencao"
                 )
                 if a_dt is not None and _as_utc(a_dt) > _as_utc(entry["updated_at"]):
@@ -656,9 +718,7 @@ class CaseAndDocumentRepository:
         idempotency_key: str | None = None,
         idempotency_fingerprint: str | None = None,
     ) -> Document:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         if case_id is not None:
             _require_tenant_row(session, DocumentCase, ctx, case_id, "DocumentCase")
         document = Document(
@@ -687,9 +747,7 @@ class CaseAndDocumentRepository:
         *,
         include_discarded: bool = False,
     ) -> Document | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         stmt = select(Document).where(
             Document.id == document_id,
             Document.organization_id == ctx.organization_id,
@@ -706,9 +764,7 @@ class CaseAndDocumentRepository:
         case_id: str,
         idempotency_key: str,
     ) -> Document | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return session.scalar(
             select(Document).where(
                 Document.organization_id == ctx.organization_id,
@@ -727,9 +783,7 @@ class CaseAndDocumentRepository:
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[Document], int]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         _require_tenant_row(session, DocumentCase, ctx, case_id, "DocumentCase")
         total = int(
             session.scalar(
@@ -793,9 +847,7 @@ class CaseAndDocumentRepository:
     def get_document_version(
         session: Session, ctx: TenantContext, version_id: str
     ) -> DocumentVersion | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return session.scalar(
             select(DocumentVersion).where(
                 DocumentVersion.id == version_id,
@@ -811,9 +863,7 @@ class CaseAndDocumentRepository:
         document_id: str,
         version_id: str,
     ) -> DocumentVersion | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return session.scalar(
             select(DocumentVersion).where(
                 DocumentVersion.id == version_id,
@@ -829,9 +879,7 @@ class CaseAndDocumentRepository:
         *,
         document_id: str,
     ) -> list[DocumentVersion]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return list(
             session.scalars(
                 select(DocumentVersion)
@@ -983,9 +1031,7 @@ class CaseAndDocumentRepository:
         version_id: str,
         case_id: str | None = None,
     ) -> tuple[Document | None, DocumentVersion | None]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         is_pg = _is_pg_session(session)
         if case_id is not None and is_pg:
             session.execute(
@@ -1081,9 +1127,7 @@ class CaseAndDocumentRepository:
         *,
         document_version_id: str,
     ) -> list[tuple[HumanReview, Document, DocumentVersion, User | None, str | None]]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         rows = session.execute(
             select(
                 HumanReview,
@@ -1126,9 +1170,7 @@ class CaseAndDocumentRepository:
         *,
         case_id: str,
     ) -> list[tuple[HumanReview, Document, DocumentVersion, User | None, str | None]]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         rows = session.execute(
             select(
                 HumanReview,
@@ -1180,21 +1222,11 @@ class AuditEventRepository:
         created_at: datetime | None = None,
     ) -> AuditEvent:
         safe_payload = assert_safe_audit_payload(payload_json)
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
-        if ctx.session_token_hash is not None:
-            apply_pg_identity_context(
-                session, session_token_hash=ctx.session_token_hash
-            )
+        _apply_tenant_rls_context(session, ctx)
         bind = session.get_bind()
         is_pg = bind is not None and bind.dialect.name == "postgresql"
 
         if is_pg:
-            session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext('audit:' || :org_id))"),
-                {"org_id": ctx.organization_id},
-            )
             org_exists = session.scalar(
                 select(Organization.id).where(Organization.id == ctx.organization_id)
             )
@@ -1218,28 +1250,30 @@ class AuditEventRepository:
                     f"Actor '{ctx.actor_user_id}' lacks active membership in organization."
                 )
 
-        latest = session.scalar(
-            select(AuditEvent)
-            .where(AuditEvent.organization_id == ctx.organization_id)
-            .order_by(AuditEvent.sequence_number.desc())
-            .limit(1)
-        )
-        next_seq = 1 if latest is None else latest.sequence_number + 1
-        prev_hash = GENESIS_AUDIT_HASH if latest is None else latest.event_hash
-        timestamp = (created_at or utc_now()).astimezone(timezone.utc)
-        event_hash = compute_audit_event_hash(
-            schema_version=AUDIT_SCHEMA_VERSION,
-            organization_id=ctx.organization_id,
-            sequence_number=next_seq,
-            actor_user_id=ctx.actor_user_id,
-            event_type=event_type,
-            target_entity_type=target_entity_type,
-            target_entity_id=target_entity_id,
-            created_at=timestamp,
-            payload_json=safe_payload,
-            prev_event_hash=prev_hash,
-        )
         if is_pg:
+            head_row = session.execute(
+                text(
+                    "SELECT last_sequence, last_event_hash "
+                    "FROM public.jyxia_get_org_audit_head(:p_org_id)"
+                ),
+                {"p_org_id": ctx.organization_id},
+            ).first()
+            last_seq = int(head_row[0]) if head_row is not None else 0
+            prev_hash = str(head_row[1]) if head_row is not None else GENESIS_AUDIT_HASH
+            next_seq = last_seq + 1
+            timestamp = (created_at or utc_now()).astimezone(timezone.utc)
+            event_hash = compute_audit_event_hash(
+                schema_version=AUDIT_SCHEMA_VERSION,
+                organization_id=ctx.organization_id,
+                sequence_number=next_seq,
+                actor_user_id=ctx.actor_user_id,
+                event_type=event_type,
+                target_entity_type=target_entity_type,
+                target_entity_id=target_entity_id,
+                created_at=timestamp,
+                payload_json=safe_payload,
+                prev_event_hash=prev_hash,
+            )
             event_id = new_uuid()
             session.execute(
                 text(
@@ -1264,9 +1298,42 @@ class AuditEventRepository:
                     "p_created_at": timestamp,
                 },
             )
-            inserted = session.scalar(select(AuditEvent).where(AuditEvent.id == event_id))
-            assert inserted is not None
-            return inserted
+            return AuditEvent(
+                id=event_id,
+                organization_id=ctx.organization_id,
+                schema_version=AUDIT_SCHEMA_VERSION,
+                sequence_number=next_seq,
+                actor_user_id=ctx.actor_user_id,
+                event_type=event_type,
+                target_entity_type=target_entity_type,
+                target_entity_id=target_entity_id,
+                payload_json=safe_payload,
+                prev_event_hash=prev_hash,
+                event_hash=event_hash,
+                created_at=timestamp,
+            )
+
+        latest = session.scalar(
+            select(AuditEvent)
+            .where(AuditEvent.organization_id == ctx.organization_id)
+            .order_by(AuditEvent.sequence_number.desc())
+            .limit(1)
+        )
+        next_seq = 1 if latest is None else latest.sequence_number + 1
+        prev_hash = GENESIS_AUDIT_HASH if latest is None else latest.event_hash
+        timestamp = (created_at or utc_now()).astimezone(timezone.utc)
+        event_hash = compute_audit_event_hash(
+            schema_version=AUDIT_SCHEMA_VERSION,
+            organization_id=ctx.organization_id,
+            sequence_number=next_seq,
+            actor_user_id=ctx.actor_user_id,
+            event_type=event_type,
+            target_entity_type=target_entity_type,
+            target_entity_id=target_entity_id,
+            created_at=timestamp,
+            payload_json=safe_payload,
+            prev_event_hash=prev_hash,
+        )
 
         row = AuditEvent(
             organization_id=ctx.organization_id,
@@ -1316,8 +1383,21 @@ class AuditEventRepository:
                 )
                 session.commit()
                 return row
-            except (IntegrityError, OperationalError) as exc:
+            except (IntegrityError, OperationalError, DBAPIError) as exc:
                 session.rollback()
+                msg_lower = str(exc).lower()
+                orig = getattr(exc, "orig", None)
+                sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+                is_retryable = isinstance(exc, (IntegrityError, OperationalError)) or (
+                    sqlstate in ("40001", "40P01")
+                    or "audit sequence mismatch" in msg_lower
+                    or "prev_event_hash mismatch" in msg_lower
+                    or "deadlock detected" in msg_lower
+                    or "could not serialize access" in msg_lower
+                    or "database is locked" in msg_lower
+                )
+                if not is_retryable:
+                    raise
                 last_error = exc
                 if attempt < max_attempts:
                     time.sleep(0.01 * attempt)
@@ -1329,23 +1409,28 @@ class AuditEventRepository:
         raise last_error
 
     @staticmethod
-    def list_events(session: Session, ctx: TenantContext) -> list[AuditEvent]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
+    def list_events(
+        session: Session,
+        ctx: TenantContext,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[AuditEvent]:
+        _apply_tenant_rls_context(session, ctx)
+        stmt = (
+            select(AuditEvent)
+            .where(AuditEvent.organization_id == ctx.organization_id)
+            .order_by(AuditEvent.sequence_number.asc())
         )
-        return list(
-            session.scalars(
-                select(AuditEvent)
-                .where(AuditEvent.organization_id == ctx.organization_id)
-                .order_by(AuditEvent.sequence_number.asc())
-            )
-        )
+        if offset > 0:
+            stmt = stmt.offset(offset)
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        return list(session.scalars(stmt))
 
     @staticmethod
     def count_events(session: Session, ctx: TenantContext) -> int:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return int(
             session.scalar(
                 select(func.count(AuditEvent.id)).where(
@@ -1448,9 +1533,7 @@ class ProcessingQueueRepository:
         *,
         idempotency_key: str,
     ) -> ProcessingRun | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return session.scalar(
             select(ProcessingRun).where(
                 ProcessingRun.organization_id == ctx.organization_id,
@@ -1466,9 +1549,7 @@ class ProcessingQueueRepository:
         document_version_id: str,
         step_type: str | None = ProcessingStepType.VERIFY_OBJECT_INTEGRITY.value,
     ) -> ProcessingRun | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         filters = [
             ProcessingRun.organization_id == ctx.organization_id,
             ProcessingRun.document_version_id == document_version_id,
@@ -1486,9 +1567,7 @@ class ProcessingQueueRepository:
         document_version_id: str,
         step_type: str,
     ) -> bool:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         row_id = session.scalar(
             select(ProcessingRun.id)
             .where(
@@ -1510,9 +1589,7 @@ class ProcessingQueueRepository:
         processing_run_id: str | None = None,
         latest_only: bool = False,
     ) -> tuple[list[tuple[ExtractedField, ProcessingRun, list[EvidenceReference]]], ProcessingRun | None]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         latest_extract_run = session.scalar(
             select(ProcessingRun)
             .where(
@@ -1588,9 +1665,7 @@ class ProcessingQueueRepository:
         list[tuple[EvidenceReference, ExtractedField, ProcessingRun]],
         ProcessingRun | None,
     ]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         latest_extract_run = session.scalar(
             select(ProcessingRun)
             .where(
@@ -1641,9 +1716,7 @@ class ProcessingQueueRepository:
         document_version_id: str,
         step_type: str = ProcessingStepType.VERIFY_OBJECT_INTEGRITY.value,
     ) -> ProcessingRun | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return session.scalar(
             select(ProcessingRun)
             .where(
@@ -1665,9 +1738,7 @@ class ProcessingQueueRepository:
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[tuple[ProcessingRun, str, str | None]], int]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         filters = [
             ProcessingRun.organization_id == ctx.organization_id,
             Document.organization_id == ctx.organization_id,
@@ -1704,9 +1775,7 @@ class ProcessingQueueRepository:
         *,
         processing_run_id: str,
     ) -> tuple[ProcessingRun, str, str | None] | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         row = session.execute(
             select(ProcessingRun, DocumentVersion.document_id, Document.case_id)
             .join(DocumentVersion, DocumentVersion.id == ProcessingRun.document_version_id)
@@ -2226,6 +2295,7 @@ class ProcessingQueueRepository:
                     chained_run = ProcessingRun(
                         organization_id=run.organization_id,
                         document_version_id=run.document_version_id,
+                        case_id=run.case_id if run.case_id is not None else (doc_row[1] if doc_row else None),
                         step_type=ProcessingStepType.EXTRACT_PDF_TEXT.value,
                         triggered_by_user_id=run.triggered_by_user_id,
                         policy_version=run.policy_version,
@@ -2711,17 +2781,19 @@ class ProcessingQueueRepository:
         if target_status not in (
             ProcessingStatus.RETRY_WAIT.value,
             ProcessingStatus.FAILED.value,
+            ProcessingStatus.CANCELLED.value,
         ):
             raise ValueError(f"Unsupported worker failure target_status: {target_status}")
 
         sanitized_detail = sanitize_technical_error_detail(error_detail)
         safe_code = re.sub(r"[^A-Z0-9_]", "_", error_code.strip().upper())[:64] or "WORKER_ERROR"
         safe_result = assert_safe_audit_payload(result_json) if result_json is not None else None
-        audit_event_type = (
-            "processing_run.retry_scheduled"
-            if target_status == ProcessingStatus.RETRY_WAIT.value
-            else "processing_run.failed"
-        )
+        if target_status == ProcessingStatus.RETRY_WAIT.value:
+            audit_event_type = "processing_run.retry_scheduled"
+        elif target_status == ProcessingStatus.CANCELLED.value:
+            audit_event_type = "processing_run.cancelled"
+        else:
+            audit_event_type = "processing_run.failed"
 
         if _is_pg_session(session):
             try:
@@ -2826,17 +2898,56 @@ class ProcessingQueueRepository:
                 session.rollback()
                 raise ValueError("Cannot schedule retry_wait when attempt_count >= max_attempts.")
 
-            run.status = target_status
+            effective_status = target_status
+            effective_code = safe_code
+            effective_detail = sanitized_detail
+            effective_audit_type = audit_event_type
+
+            if (
+                run.step_type == ProcessingStepType.COMPARE_CONSISTENCY.value
+                and target_status == ProcessingStatus.RETRY_WAIT.value
+                and run.case_id is not None
+            ):
+                newer_queued = session.scalar(
+                    select(ProcessingRun.id)
+                    .where(
+                        ProcessingRun.organization_id == run.organization_id,
+                        ProcessingRun.case_id == run.case_id,
+                        ProcessingRun.step_type == ProcessingStepType.COMPARE_CONSISTENCY.value,
+                        ProcessingRun.status.in_(
+                            (ProcessingStatus.QUEUED.value, ProcessingStatus.RETRY_WAIT.value)
+                        ),
+                        ProcessingRun.id != run.id,
+                    )
+                    .limit(1)
+                )
+                if newer_queued is not None:
+                    effective_status = ProcessingStatus.CANCELLED.value
+                    effective_code = "SUPERSEDED_BY_NEWER_QUEUED_COMPARE"
+                    effective_detail = (
+                        sanitized_detail
+                        or "Superseded by newer queued compare_consistency run for the same case."
+                    )
+                    effective_audit_type = "processing_run.cancelled"
+
+            run.status = effective_status
             run.available_at = _as_utc(available_at)
             run.lease_expires_at = None
             run.lease_token_hash = None
-            run.last_error_code = safe_code
-            run.last_error_detail = sanitized_detail
+            if effective_status == ProcessingStatus.CANCELLED.value:
+                run.worker_id = None
+            run.last_error_code = effective_code
+            run.last_error_detail = effective_detail
             run.result_json = safe_result
             run.readable = False
             run.readiness_state = None
-            if target_status == ProcessingStatus.FAILED.value:
+            if effective_status in (
+                ProcessingStatus.FAILED.value,
+                ProcessingStatus.CANCELLED.value,
+            ):
                 started_utc = _as_utc(run.started_at) if run.started_at is not None else now
+                if run.started_at is None:
+                    run.started_at = started_utc
                 run.finished_at = max(now, started_utc)
             else:
                 run.finished_at = None
@@ -2850,16 +2961,16 @@ class ProcessingQueueRepository:
                     actor_user_id=None,
                     source="worker",
                 ),
-                event_type=audit_event_type,
+                event_type=effective_audit_type,
                 target_entity_type="processing_run",
                 target_entity_id=run.id,
                 payload_json={
-                    "operation": audit_event_type.replace(".", "_"),
+                    "operation": effective_audit_type.replace(".", "_"),
                     "processing_run_id": run.id,
-                    "target_status": target_status,
+                    "target_status": effective_status,
                     "worker_id": worker_id,
-                    "error_code": safe_code,
-                    "error_detail": sanitized_detail,
+                    "error_code": effective_code,
+                    "error_detail": effective_detail,
                     "administrative_only": True,
                     "clinical_approval": False,
                 },
@@ -2992,15 +3103,55 @@ class ProcessingQueueRepository:
                             if expired.started_at is not None
                             else now
                         )
+                        if expired.started_at is None:
+                            expired.started_at = started_utc
                         expired.finished_at = max(now, started_utc)
                     else:
-                        target_status = ProcessingStatus.QUEUED.value
-                        audit_event_type = "processing_run.lease_reclaimed"
-                        error_code = "LEASE_EXPIRED"
-                        error_detail = (
-                            "Expired worker lease reclaimed for safe re-execution."
-                        )
-                        expired.finished_at = None
+                        newer_queued = None
+                        if (
+                            expired.step_type == ProcessingStepType.COMPARE_CONSISTENCY.value
+                            and expired.case_id is not None
+                        ):
+                            newer_queued = session.scalar(
+                                select(ProcessingRun.id)
+                                .where(
+                                    ProcessingRun.organization_id == expired.organization_id,
+                                    ProcessingRun.case_id == expired.case_id,
+                                    ProcessingRun.step_type
+                                    == ProcessingStepType.COMPARE_CONSISTENCY.value,
+                                    ProcessingRun.status.in_(
+                                        (
+                                            ProcessingStatus.QUEUED.value,
+                                            ProcessingStatus.RETRY_WAIT.value,
+                                        )
+                                    ),
+                                    ProcessingRun.id != expired.id,
+                                )
+                                .limit(1)
+                            )
+                        if newer_queued is not None:
+                            target_status = ProcessingStatus.CANCELLED.value
+                            audit_event_type = "processing_run.cancelled"
+                            error_code = "SUPERSEDED_BY_NEWER_QUEUED_COMPARE"
+                            error_detail = (
+                                "Expired compare_consistency run superseded by newer queued compare run."
+                            )
+                            started_utc = (
+                                _as_utc(expired.started_at)
+                                if expired.started_at is not None
+                                else now
+                            )
+                            if expired.started_at is None:
+                                expired.started_at = started_utc
+                            expired.finished_at = max(now, started_utc)
+                        else:
+                            target_status = ProcessingStatus.QUEUED.value
+                            audit_event_type = "processing_run.lease_reclaimed"
+                            error_code = "LEASE_EXPIRED"
+                            error_detail = (
+                                "Expired worker lease reclaimed for safe re-execution."
+                            )
+                            expired.finished_at = None
 
                     expired.status = target_status
                     expired.available_at = now
@@ -3053,9 +3204,7 @@ class ProcessingQueueRepository:
         *,
         case_id: str,
     ) -> ProcessingRun | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return session.scalar(
             select(ProcessingRun)
             .where(
@@ -3075,9 +3224,7 @@ class ProcessingQueueRepository:
         *,
         case_id: str,
     ) -> ProcessingRun | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         return session.scalar(
             select(ProcessingRun)
             .where(
@@ -3100,9 +3247,7 @@ class ProcessingQueueRepository:
         case_id: str,
         review_id: str,
     ) -> bool:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         latest = session.scalar(
             select(ConsistencyAssessment)
             .where(
@@ -3120,6 +3265,12 @@ class ProcessingQueueRepository:
         for doc_snap in latest.compared_snapshot_json:
             if not isinstance(doc_snap, dict):
                 continue
+            direct_ids = doc_snap.get("human_review_ids")
+            if isinstance(direct_ids, list) and review_id in direct_ids:
+                return True
+            for rev_snap in doc_snap.get("human_reviews", []) or []:
+                if isinstance(rev_snap, dict) and rev_snap.get("review_id") == review_id:
+                    return True
             for ver_snap in doc_snap.get("versions", []) or []:
                 if not isinstance(ver_snap, dict):
                     continue
@@ -3135,9 +3286,7 @@ class ProcessingQueueRepository:
         *,
         case_id: str,
     ) -> tuple[Document, DocumentVersion] | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         row = session.execute(
             select(Document, DocumentVersion)
             .join(
@@ -3184,9 +3333,7 @@ class ProcessingQueueRepository:
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[tuple[ConsistencyAssessment, dict[str, str]]], int]:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         total = int(
             session.scalar(
                 select(func.count(ConsistencyAssessment.id)).where(
@@ -3240,9 +3387,7 @@ class ProcessingQueueRepository:
         case_id: str,
         assessment_id: str,
     ) -> tuple[ConsistencyAssessment, list[ConsistencyAxisResult]] | None:
-        apply_pg_rls_context(
-            session, organization_id=ctx.organization_id, user_id=ctx.actor_user_id
-        )
+        _apply_tenant_rls_context(session, ctx)
         assessment = session.scalar(
             select(ConsistencyAssessment).where(
                 ConsistencyAssessment.organization_id == ctx.organization_id,
@@ -3279,6 +3424,7 @@ class ProcessingQueueRepository:
         worker_id: str,
         lease_token_hash: str,
         max_issue_date_spread_days: int = DEFAULT_CONSISTENCY_TEMPORALITY_MAX_AGE_DAYS,
+        reference_date: date | None = None,
         engine_version: str = DEFAULT_CONSISTENCY_ENGINE_VERSION,
         policy_version: str = DEFAULT_CONSISTENCY_POLICY_VERSION,
     ) -> tuple[CaseConsistencyInput, int]:
@@ -3403,6 +3549,7 @@ class ProcessingQueueRepository:
                     engine_version=engine_version,
                     policy_version=policy_version,
                     max_issue_date_spread_days=max_issue_date_spread_days,
+                    reference_date=reference_date,
                     documents=tuple(docs_in),
                 ),
                 int(snap.get("last_assessment_sequence") or 0),
@@ -3488,18 +3635,7 @@ class ProcessingQueueRepository:
                         .order_by(ProcessingRun.created_at.desc(), ProcessingRun.id.desc())
                         .limit(1)
                     )
-                    succeeded_ext = session.scalar(
-                        select(ProcessingRun)
-                        .where(
-                            ProcessingRun.organization_id == run.organization_id,
-                            ProcessingRun.document_version_id == v.id,
-                            ProcessingRun.step_type == ProcessingStepType.EXTRACT_PDF_TEXT.value,
-                            ProcessingRun.status == ProcessingStatus.SUCCEEDED.value,
-                        )
-                        .order_by(ProcessingRun.created_at.desc(), ProcessingRun.id.desc())
-                        .limit(1)
-                    )
-                    latest_ext = succeeded_ext or session.scalar(
+                    latest_ext = session.scalar(
                         select(ProcessingRun)
                         .where(
                             ProcessingRun.organization_id == run.organization_id,
@@ -3510,14 +3646,17 @@ class ProcessingQueueRepository:
                         .limit(1)
                     )
                     fields_in = []
-                    if succeeded_ext is not None:
+                    if (
+                        latest_ext is not None
+                        and latest_ext.status == ProcessingStatus.SUCCEEDED.value
+                    ):
                         ef_rows = list(
                             session.scalars(
                                 select(ExtractedField)
                                 .where(
                                     ExtractedField.organization_id == run.organization_id,
                                     ExtractedField.document_version_id == v.id,
-                                    ExtractedField.processing_run_id == succeeded_ext.id,
+                                    ExtractedField.processing_run_id == latest_ext.id,
                                 )
                                 .order_by(ExtractedField.field_key.asc())
                             )
@@ -3641,6 +3780,7 @@ class ProcessingQueueRepository:
                     engine_version=engine_version,
                     policy_version=policy_version,
                     max_issue_date_spread_days=max_issue_date_spread_days,
+                    reference_date=reference_date,
                     documents=tuple(docs_in),
                 ),
                 last_assess_seq,

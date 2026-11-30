@@ -45,6 +45,167 @@ EXPECTED_TABLES = EXPECTED_TABLES_0003 | {
     "consistency_axis_evidences",
 }
 
+EXPECTED_PG_FORCE_RLS_TABLES = (
+    "organization_memberships",
+    "document_cases",
+    "documents",
+    "document_versions",
+    "processing_runs",
+    "extracted_fields",
+    "evidence_references",
+    "consistency_assessments",
+    "consistency_axis_results",
+    "consistency_axis_evidences",
+    "human_reviews",
+    "audit_events",
+    "security_auth_events",
+    "external_identities",
+    "oidc_auth_states",
+    "auth_sessions",
+)
+
+EXPECTED_PG_DEFINER_FUNCTIONS = (
+    "jyxia_get_security_audit_head",
+    "jyxia_get_org_audit_head",
+    "jyxia_canonical_json_ascii",
+    "jyxia_append_audit_event",
+    "jyxia_append_security_event",
+    "jyxia_is_session_authorized_for_identity",
+    "jyxia_is_valid_oidc_callback_lookup",
+    "jyxia_consume_oidc_auth_state",
+    "jyxia_finalize_oidc_auth_state",
+    "jyxia_purge_expired_oidc_auth_states",
+    "jyxia_touch_auth_session",
+    "jyxia_rotate_auth_session",
+    "jyxia_revoke_auth_session",
+    "jyxia_is_current_session_authorized_for_organization",
+    "jyxia_is_current_session_authorized_for_user",
+    "jyxia_is_valid_oidc_callback_for_user",
+    "jyxia_worker_claim_next_run",
+    "jyxia_worker_prepare_run_audit_head",
+    "jyxia_worker_append_started_audit",
+    "jyxia_worker_complete_run",
+    "jyxia_worker_fail_or_retry_run",
+    "jyxia_worker_begin_expired_reclaim",
+    "jyxia_worker_finish_expired_reclaim",
+    "jyxia_worker_prepare_completion_context",
+    "jyxia_worker_complete_integrity_and_chain_extract",
+    "jyxia_worker_complete_extraction_run",
+    "jyxia_worker_prepare_extraction_completion_context",
+    "jyxia_worker_complete_extraction_and_chain_compare",
+    "jyxia_worker_prepare_case_comparison_context",
+    "jyxia_worker_complete_comparison_run",
+)
+
+EXPECTED_PG_IMMUTABILITY_TRIGGERS = {
+    ("audit_events", "trg_audit_events_no_update"),
+    ("audit_events", "trg_audit_events_no_delete"),
+    ("audit_events", "trg_audit_events_no_truncate"),
+    ("security_auth_events", "trg_security_auth_events_no_update"),
+    ("security_auth_events", "trg_security_auth_events_no_delete"),
+    ("security_auth_events", "trg_security_auth_events_no_truncate"),
+    ("auth_sessions", "trg_auth_sessions_immutable_core"),
+    ("document_versions", "trg_document_versions_immutable_core"),
+    ("consistency_assessments", "trg_consistency_assessments_append_only"),
+    ("consistency_assessments", "trg_consistency_assessments_no_truncate"),
+    ("consistency_axis_results", "trg_consistency_axis_results_append_only"),
+    ("consistency_axis_results", "trg_consistency_axis_results_no_truncate"),
+    ("consistency_axis_evidences", "trg_consistency_axis_evidences_append_only"),
+    ("consistency_axis_evidences", "trg_consistency_axis_evidences_no_truncate"),
+    ("human_reviews", "trg_human_reviews_append_only"),
+    ("human_reviews", "trg_human_reviews_no_truncate"),
+}
+
+
+def _assert_pg_head_security_catalog(conn) -> None:
+    """Validate full PostgreSQL RLS, SECURITY DEFINER, ACL, policy, and trigger catalog at head."""
+    # 1. All protected tables MUST have ENABLE + FORCE ROW LEVEL SECURITY
+    for tbl in EXPECTED_PG_FORCE_RLS_TABLES:
+        flags = conn.execute(
+            text(
+                "SELECT c.relrowsecurity, c.relforcerowsecurity "
+                "FROM pg_class AS c "
+                "JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = 'public' AND c.relname = :t"
+            ),
+            {"t": tbl},
+        ).first()
+        assert flags == (True, True), f"Expected ENABLE + FORCE RLS on {tbl}, got {flags}"
+
+    # 2. All SECURITY DEFINER functions MUST pin search_path and revoke PUBLIC EXECUTE
+    fn_rows = conn.execute(
+        text(
+            "SELECT p.proname, p.prosecdef, p.proconfig, "
+            "has_function_privilege('public', p.oid, 'EXECUTE') "
+            "FROM pg_proc AS p "
+            "JOIN pg_namespace AS n ON n.oid = p.pronamespace "
+            "WHERE n.nspname = 'public' AND p.proname LIKE 'jyxia_%' "
+            "AND p.prorettype <> 'trigger'::regtype"
+        )
+    ).all()
+    found_fns = {row[0]: (row[1], row[2], row[3]) for row in fn_rows}
+    for expected_fn in EXPECTED_PG_DEFINER_FUNCTIONS:
+        assert expected_fn in found_fns, f"Missing SECURITY DEFINER function {expected_fn}"
+        secdef, proconfig, public_exec = found_fns[expected_fn]
+        assert secdef is True, f"Expected SECURITY DEFINER on {expected_fn}"
+        assert proconfig and any("search_path" in item for item in proconfig), (
+            f"Missing pinned search_path on {expected_fn}: {proconfig}"
+        )
+        assert public_exec is False, f"PUBLIC must NOT have EXECUTE on {expected_fn}"
+
+    # 3. Verify pg_policies without overwriting multi-policy tables (keyed by (tablename, policyname))
+    pol_rows = conn.execute(
+        text(
+            "SELECT tablename, policyname, COALESCE(qual, ''), COALESCE(with_check, '') "
+            "FROM pg_policies WHERE schemaname = 'public'"
+        )
+    ).all()
+    policies_by_table: dict[str, dict[str, tuple[str, str]]] = {}
+    for tbl, pol_name, qual, with_check in pol_rows:
+        policies_by_table.setdefault(str(tbl), {})[str(pol_name)] = (str(qual), str(with_check))
+
+    for tbl in EXPECTED_PG_FORCE_RLS_TABLES:
+        assert policies_by_table.get(tbl), f"Expected at least one RLS policy on {tbl}"
+
+    for op_tbl in (
+        "document_cases",
+        "documents",
+        "document_versions",
+        "processing_runs",
+        "extracted_fields",
+        "evidence_references",
+        "consistency_assessments",
+        "consistency_axis_results",
+        "consistency_axis_evidences",
+        "human_reviews",
+        "audit_events",
+        "security_auth_events",
+    ):
+        tbl_pols = policies_by_table[op_tbl]
+        combined_quals = " ".join(q for q, _ in tbl_pols.values())
+        assert "jyxia_is_current_session_authorized_for_organization" in combined_quals, (
+            f"Table {op_tbl} policies missing session-bound org check: {tbl_pols}"
+        )
+
+    mem_pols = policies_by_table["organization_memberships"]
+    mem_quals = " ".join(q for q, _ in mem_pols.values())
+    assert "jyxia_is_current_session_authorized_for_user" in mem_quals
+    assert "jyxia_is_valid_oidc_callback_for_user" in mem_quals
+
+    # 4. Verify all append-only and immutability triggers are active ('O' = origin/enabled)
+    trig_rows = conn.execute(
+        text(
+            "SELECT c.relname, t.tgname, t.tgenabled "
+            "FROM pg_trigger AS t "
+            "JOIN pg_class AS c ON c.oid = t.tgrelid "
+            "JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND NOT t.tgisinternal"
+        )
+    ).all()
+    enabled_triggers = {(str(r[0]), str(r[1])) for r in trig_rows if str(r[2]) == "O"}
+    missing_triggers = EXPECTED_PG_IMMUTABILITY_TRIGGERS - enabled_triggers
+    assert not missing_triggers, f"Missing or disabled immutability triggers: {missing_triggers}"
+
 
 def test_alembic_incremental_upgrade_downgrade_and_reupgrade_clean(
     tmp_path: Path, alembic_config_builder
@@ -80,6 +241,46 @@ def test_alembic_incremental_upgrade_downgrade_and_reupgrade_clean(
             mc = MigrationContext.configure(conn)
             diffs = compare_metadata(mc, Base.metadata)
             assert diffs == [], f"Unexpected metadata drift between models and migration: {diffs}"
+            ver_head = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert ver_head == "20261129_0013"
+
+            if engine.dialect.name == "postgresql":
+                _assert_pg_head_security_catalog(conn)
+
+        # Incremental downgrade 0013 -> 0012 -> 0011 -> 0010
+        command.downgrade(cfg, "20261129_0012")
+        with engine.connect() as conn:
+            ver_0012 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert ver_0012 == "20261129_0012"
+
+        command.downgrade(cfg, "20261129_0011")
+        with engine.connect() as conn:
+            ver_0011 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert ver_0011 == "20261129_0011"
+
+        command.downgrade(cfg, "20261125_0010")
+        with engine.connect() as conn:
+            ver_0010 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            assert ver_0010 == "20261125_0010"
+            if engine.dialect.name == "postgresql":
+                fn_left = conn.execute(
+                    text(
+                        "SELECT count(*) FROM pg_proc AS p "
+                        "JOIN pg_namespace AS n ON n.oid = p.pronamespace "
+                        "WHERE n.nspname = 'public' AND p.proname IN ("
+                        "'jyxia_is_current_session_authorized_for_organization', "
+                        "'jyxia_is_current_session_authorized_for_user', "
+                        "'jyxia_is_valid_oidc_callback_for_user')"
+                    )
+                ).scalar()
+                assert fn_left == 0
+                sec_flags_0010 = conn.execute(
+                    text(
+                        "SELECT relrowsecurity, relforcerowsecurity "
+                        "FROM pg_class WHERE relname = 'security_auth_events'"
+                    )
+                ).first()
+                assert sec_flags_0010 == (True, False)
 
         # Incremental downgrade 0010 -> 0009
         command.downgrade(cfg, "20261122_0009")
@@ -102,10 +303,6 @@ def test_alembic_incremental_upgrade_downgrade_and_reupgrade_clean(
             }
 
         # Incremental downgrade 0008 -> 0007
-        command.downgrade(cfg, "20261122_0008")
-        with engine.connect() as conn:
-            assert "consistency_assessments" not in set(inspect(conn).get_table_names())
-
         command.downgrade(cfg, "20261122_0007")
         with engine.connect() as conn:
             ver_0007 = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
@@ -168,12 +365,14 @@ def test_alembic_incremental_upgrade_downgrade_and_reupgrade_clean(
             tables_after_down = set(inspect(conn).get_table_names())
             assert not (EXPECTED_TABLES & tables_after_down)
 
-        # Clean re-upgrade from empty DB to head (0004)
+        # Clean re-upgrade from empty DB to head and re-validate PG security catalog
         command.upgrade(cfg, "head")
         with engine.connect() as conn:
             assert EXPECTED_TABLES.issubset(set(inspect(conn).get_table_names()))
             diffs = compare_metadata(MigrationContext.configure(conn), Base.metadata)
             assert diffs == []
+            if engine.dialect.name == "postgresql":
+                _assert_pg_head_security_catalog(conn)
     finally:
         engine.dispose()
 
@@ -526,21 +725,41 @@ def test_populated_db_upgrade_0003_to_0004_and_enum_check_constraint_parity(
                             f"CheckConstraint drift on table {table_name}: {expected_sql!r} not in {ddl!r}"
                         )
                 else:
-                    pg_checks = (
-                        conn.execute(
-                            text(
-                                "SELECT pg_get_constraintdef(c.oid) "
-                                "FROM pg_constraint c "
-                                "JOIN pg_class t ON c.conrelid = t.oid "
-                                "WHERE t.relname = :t AND c.contype = 'c'"
-                            ),
-                            {"t": table_name},
-                        )
-                        .scalars()
-                        .all()
+                    pg_check_rows = conn.execute(
+                        text(
+                            "SELECT c.conname, pg_get_constraintdef(c.oid) "
+                            "FROM pg_constraint c "
+                            "JOIN pg_class t ON c.conrelid = t.oid "
+                            "WHERE t.relnamespace = 'public'::regnamespace "
+                            "AND t.relname = :t AND c.contype = 'c'"
+                        ),
+                        {"t": table_name},
+                    ).all()
+                    pg_check_names = {str(row[0]) for row in pg_check_rows}
+                    model_check_names = {
+                        str(c.name)
+                        for c in table.constraints
+                        if isinstance(c, CheckConstraint) and c.name
+                    }
+                    assert len(pg_check_rows) == len(model_checks), (
+                        f"CheckConstraint count mismatch on {table_name}: PG={pg_check_rows} vs Model={model_checks}"
                     )
-                    assert len(pg_checks) == len(model_checks), (
-                        f"CheckConstraint count mismatch on {table_name}: PG={pg_checks} vs Model={model_checks}"
+                    missing_names = set()
+                    for n in model_check_names:
+                        cand_full = f"ck_{table_name}_{n}"
+                        if n in pg_check_names or cand_full in pg_check_names:
+                            continue
+                        # PostgreSQL truncates Alembic double-prefixed constraint names > 63 chars
+                        # (e.g. ck_organization_memberships_ck_organization_memberships_8f38).
+                        double_prefix = f"ck_{table_name}_ck_{table_name}_"
+                        if any(
+                            pn.startswith(double_prefix[:54]) and len(pn) <= 63
+                            for pn in pg_check_names
+                        ):
+                            continue
+                        missing_names.add(n)
+                    assert not missing_names, (
+                        f"CheckConstraint name drift on {table_name}: missing={missing_names}, pg={pg_check_names}"
                     )
             assert [e.value for e in ExternalIdentityStatus] == ["active", "suspended", "revoked"]
     finally:

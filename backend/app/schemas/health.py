@@ -22,4 +22,4 @@ class ReadyHealthResponse(BaseModel):
     service: str
     version: str
     database: Literal["reachable", "unconfigured", "unavailable"]
-    auth_mode: str = "oidc_inactive_phase_0_1"
+    auth_mode: Literal["oidc_pkce_mfa_active", "oidc_disabled_dev_test"] = "oidc_disabled_dev_test"

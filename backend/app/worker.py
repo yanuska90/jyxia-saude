@@ -6,11 +6,11 @@ import argparse
 import logging
 import sys
 
-from app.core.config import ConfigurationError, Settings, load_settings
+from app.core.config import ConfigurationError, Settings, load_worker_settings
 from app.core.logging import LOGGER_NAME, build_safe_log_extra, configure_logging
 from app.db.session import create_db_engine, create_session_factory
 from app.services.processing_worker import ProcessingWorker
-from app.services.storage import LocalControlledSyntheticStorage
+from app.services.storage import build_default_storage
 
 
 def resolve_worker_database_url(settings: Settings) -> str:
@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    settings = load_settings(strict_database=False)
+    settings = load_worker_settings()
     configure_logging(settings.log_level)
     logger = logging.getLogger(LOGGER_NAME)
 
@@ -50,11 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     worker_db_url = resolve_worker_database_url(settings)
     engine = create_db_engine(worker_db_url, echo=settings.debug)
     session_factory = create_session_factory(engine)
-    storage = LocalControlledSyntheticStorage(
-        settings.storage_root,
-        enabled=settings.allow_local_synthetic_storage,
-        max_bytes=settings.max_document_bytes,
-    )
+    storage = build_default_storage(settings)
     worker = ProcessingWorker(session_factory, storage, settings)
     max_cycles = 1 if args.once else args.max_cycles
 

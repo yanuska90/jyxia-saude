@@ -64,8 +64,8 @@ def _seed_provisioned_user(migrated_engine, *, issuer: str, subject: str, email:
         session.close()
 
 
-def test_unconfigured_oidc_fails_closed_with_503(migrated_engine) -> None:
-    app = create_app(Settings(env="test", oidc_enabled=False), engine=migrated_engine)
+def test_unconfigured_oidc_fails_closed_with_503(app_engine) -> None:
+    app = create_app(Settings(env="test", oidc_enabled=False), engine=app_engine)
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
         assert client.get("/api/v1/auth/login", follow_redirects=False).status_code == 503
         assert client.get("/api/v1/auth/callback?code=c&state=s", follow_redirects=False).status_code == 503
@@ -240,12 +240,14 @@ def test_oidc_token_and_mfa_validation_rejects_all_tampered_and_weak_tokens() ->
     assert (idp.jwks_calls - calls_before) == 0
 
 
-def test_pkce_encryption_at_rest_state_replay_and_outage_fail_closed(migrated_engine) -> None:
+def test_pkce_encryption_at_rest_state_replay_and_outage_fail_closed(
+    migrated_engine, app_engine, auth_engine
+) -> None:
     idp = MockOidcProviderState()
     settings = _oidc_settings()
     adapter = StandardOidcProviderAdapter(settings, transport=idp.transport())
     _seed_provisioned_user(migrated_engine, issuer=idp.issuer, subject="sub-pkce-1")
-    app = create_app(settings, engine=migrated_engine, oidc_adapter=adapter)
+    app = create_app(settings, engine=app_engine, auth_engine=auth_engine, oidc_adapter=adapter)
     factory = create_session_factory(migrated_engine)
 
     with TestClient(app, base_url="http://127.0.0.1:8000") as client:
@@ -353,7 +355,9 @@ def test_pkce_encryption_at_rest_state_replay_and_outage_fail_closed(migrated_en
         }
         idp.fail_jwks = True
         fresh_jwks_adapter = StandardOidcProviderAdapter(settings, transport=idp.transport())
-        app_jwks_down = create_app(settings, engine=migrated_engine, oidc_adapter=fresh_jwks_adapter)
+        app_jwks_down = create_app(
+            settings, engine=app_engine, auth_engine=auth_engine, oidc_adapter=fresh_jwks_adapter
+        )
         with TestClient(app_jwks_down, base_url="http://127.0.0.1:8000") as jwks_client:
             jwks_client.cookies.set(
                 "jyxia_oidc_tx",
@@ -372,7 +376,9 @@ def test_pkce_encryption_at_rest_state_replay_and_outage_fail_closed(migrated_en
         # Outage during login fails closed with 503 & logs OIDC_PROVIDER_UNAVAILABLE
         idp.fail_discovery = True
         fresh_adapter = StandardOidcProviderAdapter(settings, transport=idp.transport())
-        app_outage = create_app(settings, engine=migrated_engine, oidc_adapter=fresh_adapter)
+        app_outage = create_app(
+            settings, engine=app_engine, auth_engine=auth_engine, oidc_adapter=fresh_adapter
+        )
         with TestClient(app_outage, base_url="http://127.0.0.1:8000") as outage_client:
             out_resp = outage_client.get("/api/v1/auth/login", follow_redirects=False)
             assert out_resp.status_code == 503

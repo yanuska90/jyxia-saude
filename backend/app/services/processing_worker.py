@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 import logging
+import os
+from pathlib import Path
 import random
 import signal
 import threading
@@ -324,12 +326,23 @@ def execute_extract_pdf_text_step(
         max_complexity_objects=settings.pdf_max_complexity_objects,
     )
     try:
-        extraction = extract_pdf_document(
-            raw_bytes,
-            limits=limits,
-            extractor_version=claimed.extractor_version,
-            source_sha256_hex=claimed.sha256_hex,
-        )
+        if settings.worker_pdf_subprocess_isolation:
+            from app.services.pdf_extraction_subprocess import extract_pdf_document_isolated
+
+            extraction = extract_pdf_document_isolated(
+                raw_bytes,
+                limits=limits,
+                extractor_version=claimed.extractor_version,
+                source_sha256_hex=claimed.sha256_hex,
+                max_memory_mb=settings.pdf_subprocess_max_memory_mb,
+            )
+        else:
+            extraction = extract_pdf_document(
+                raw_bytes,
+                limits=limits,
+                extractor_version=claimed.extractor_version,
+                source_sha256_hex=claimed.sha256_hex,
+            )
     except PdfExtractionError as exc:
         raise PermanentProcessingError(
             exc.error_code,
@@ -363,6 +376,8 @@ def execute_compare_consistency_step(
     claimed: ClaimedProcessingRunRecord,
     session_factory: sessionmaker[Session],
     settings: Settings,
+    *,
+    reference_date: date | None = None,
 ) -> ComparisonStepExecution:
     """Execute deterministic 4-axis documentary comparison strictly from persisted extractions."""
     session = session_factory()
@@ -375,6 +390,7 @@ def execute_compare_consistency_step(
             else settings.worker_id,  # resolved in worker below
             lease_token_hash=claimed.lease_token_hash,
             max_issue_date_spread_days=settings.consistency_temporality_max_age_days,
+            reference_date=reference_date if reference_date is not None else utc_now().date(),
             engine_version=claimed.extractor_version or settings.consistency_engine_version,
             policy_version=claimed.policy_version or settings.consistency_policy_version,
         )
@@ -436,6 +452,7 @@ class ProcessingWorker:
         rng: random.Random | None = None,
         step_executor: StepExecutorFn | None = None,
         step_types: Sequence[str] | str | None = None,
+        reference_date_provider: Callable[[], date] | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.storage = storage
@@ -443,6 +460,7 @@ class ProcessingWorker:
         self.worker_id = (worker_id or settings.worker_id).strip()
         self._rng = rng or random.Random()
         self._custom_step_executor = step_executor
+        self._reference_date_provider = reference_date_provider or (lambda: utc_now().date())
         if step_types is None:
             self._claim_step_type = "any"
         elif isinstance(step_types, str):
@@ -482,6 +500,7 @@ class ProcessingWorker:
                     worker_id=self.worker_id,
                     lease_token_hash=claimed.lease_token_hash,
                     max_issue_date_spread_days=self.settings.consistency_temporality_max_age_days,
+                    reference_date=self._reference_date_provider(),
                     engine_version=claimed.extractor_version
                     or self.settings.consistency_engine_version,
                     policy_version=claimed.policy_version
@@ -543,6 +562,17 @@ class ProcessingWorker:
 
             try:
                 step_output = self._execute_step(claimed)
+            except LeaseOwnershipError:
+                lease_lost_count += 1
+                logger.warning(
+                    "Worker lost lease during step preparation or execution.",
+                    extra=build_safe_log_extra(
+                        organization_id=claimed.organization_id,
+                        processing_run_id=claimed.run_id,
+                        worker_id=self.worker_id,
+                    ),
+                )
+                continue
             except Exception as exc:
                 is_transient, error_code, error_detail = classify_step_exception(exc)
                 can_retry = is_transient and claimed.attempt_count < claimed.max_attempts
@@ -736,6 +766,19 @@ class ProcessingWorker:
         if hasattr(signal, "SIGTERM"):
             signal.signal(signal.SIGTERM, _handle_stop)
 
+    def _write_heartbeat(self) -> None:
+        raw_path = getattr(self.settings, "worker_heartbeat_path", None)
+        if not raw_path:
+            return
+        try:
+            target = Path(raw_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}")
+            tmp_path.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+            os.replace(tmp_path, target)
+        except OSError:
+            pass
+
     def run_loop(
         self,
         *,
@@ -744,6 +787,7 @@ class ProcessingWorker:
     ) -> WorkerCycleStats:
         if handle_signals:
             self.install_signal_handlers()
+        self._write_heartbeat()
 
         totals = {
             "reclaimed_leases": 0,
@@ -754,17 +798,38 @@ class ProcessingWorker:
             "lease_lost": 0,
         }
         cycles = 0
+        consecutive_errors = 0
         while not self._stop_event.is_set():
             if max_cycles is not None and cycles >= max_cycles:
                 break
             cycles += 1
+            cycle_failed = False
             try:
                 stats = self.process_one_cycle()
+                consecutive_errors = 0
+                self._write_heartbeat()
             except OperationalError as exc:
+                cycle_failed = True
+                consecutive_errors += 1
                 logger.warning(
                     "Transient database operational error in worker poll cycle (%s).",
                     type(exc).__name__,
-                    extra=build_safe_log_extra(worker_id=self.worker_id),
+                    extra=build_safe_log_extra(
+                        worker_id=self.worker_id,
+                        consecutive_errors=consecutive_errors,
+                    ),
+                )
+                stats = WorkerCycleStats()
+            except Exception as exc:
+                cycle_failed = True
+                consecutive_errors += 1
+                logger.error(
+                    "Unexpected error isolated in worker poll cycle (%s); continuing with bounded backoff.",
+                    type(exc).__name__,
+                    extra=build_safe_log_extra(
+                        worker_id=self.worker_id,
+                        consecutive_errors=consecutive_errors,
+                    ),
                 )
                 stats = WorkerCycleStats()
             totals["reclaimed_leases"] += stats.reclaimed_leases
@@ -776,7 +841,14 @@ class ProcessingWorker:
 
             if max_cycles is not None and cycles >= max_cycles:
                 break
-            if stats.claimed == 0 and stats.reclaimed_leases == 0:
+            if cycle_failed:
+                backoff_wait = min(
+                    30.0,
+                    max(0.1, float(self.settings.worker_poll_interval_seconds))
+                    * (2 ** min(consecutive_errors - 1, 5)),
+                )
+                self._stop_event.wait(timeout=backoff_wait)
+            elif stats.claimed == 0 and stats.reclaimed_leases == 0:
                 self._stop_event.wait(timeout=self.settings.worker_poll_interval_seconds)
             else:
                 # Yield momentarily to avoid tight spin while continuing through queued backlog

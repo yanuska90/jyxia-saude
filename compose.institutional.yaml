@@ -6,20 +6,66 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-SYNTHETIC_LOCAL_ONLY_CHANGE_ME}
       POSTGRES_DB: ${POSTGRES_DB:-jyxia_institutional}
       JYXIA_APP_DB_PASSWORD: ${JYXIA_APP_DB_PASSWORD:-SYNTHETIC_APP_ROLE_LOCAL_CHANGE_ME}
+      JYXIA_AUTH_DB_PASSWORD: ${JYXIA_AUTH_DB_PASSWORD:-SYNTHETIC_AUTH_ROLE_LOCAL_CHANGE_ME}
       JYXIA_WORKER_DB_PASSWORD: ${JYXIA_WORKER_DB_PASSWORD:-SYNTHETIC_WORKER_ROLE_LOCAL_CHANGE_ME}
-    ports:
-      - "127.0.0.1:5432:5432"
     volumes:
       - jyxia_pgdata:/var/lib/postgresql/data
       - ./backend/infra/postgres_init_roles.sql:/opt/jyxia/postgres_init_roles.sql:ro
       - ./backend/infra/postgres_init_roles.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     security_opt:
       - "no-new-privileges:true"
+    pids_limit: 128
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - jyxia_internal
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-jyxia_migrator} -d ${POSTGRES_DB:-jyxia_institutional}"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  migrator:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["alembic", "-c", "/app/backend/alembic.ini", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      JYXIA_MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-jyxia_migrator}:${POSTGRES_PASSWORD:-SYNTHETIC_LOCAL_ONLY_CHANGE_ME}@postgres:5432/${POSTGRES_DB:-jyxia_institutional}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    pids_limit: 32
+    mem_limit: 256m
+    tmpfs:
+      - "/tmp:size=16m,noexec,nosuid"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - jyxia_internal
+    healthcheck:
+      disable: true
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.8.2
@@ -34,8 +80,19 @@ services:
       - "127.0.0.1:8080:8080"
     volumes:
       - ./backend/keycloak/jyxia-dev-realm.json:/opt/keycloak/data/import/jyxia-dev-realm.json:ro
+    cap_drop:
+      - ALL
     security_opt:
       - "no-new-privileges:true"
+    pids_limit: 256
+    mem_limit: 1024m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - jyxia_edge
     healthcheck:
       test:
         [
@@ -53,6 +110,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
       keycloak:
         condition: service_healthy
     environment:
@@ -61,7 +120,7 @@ services:
       JYXIA_DEBUG: "false"
       JYXIA_LOG_LEVEL: ${JYXIA_LOG_LEVEL:-INFO}
       JYXIA_DATABASE_URL: postgresql+psycopg://jyxia_app:${JYXIA_APP_DB_PASSWORD:-SYNTHETIC_APP_ROLE_LOCAL_CHANGE_ME}@postgres:5432/${POSTGRES_DB:-jyxia_institutional}
-      JYXIA_MIGRATION_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-jyxia_migrator}:${POSTGRES_PASSWORD:-SYNTHETIC_LOCAL_ONLY_CHANGE_ME}@postgres:5432/${POSTGRES_DB:-jyxia_institutional}
+      JYXIA_AUTH_DATABASE_URL: postgresql+psycopg://jyxia_auth:${JYXIA_AUTH_DB_PASSWORD:-SYNTHETIC_AUTH_ROLE_LOCAL_CHANGE_ME}@postgres:5432/${POSTGRES_DB:-jyxia_institutional}
       JYXIA_STORAGE_ROOT: /var/lib/jyxia/synthetic_storage
       JYXIA_ALLOW_LOCAL_SYNTHETIC_STORAGE: "true"
       JYXIA_MAX_DOCUMENT_BYTES: ${JYXIA_MAX_DOCUMENT_BYTES:-10485760}
@@ -72,7 +131,7 @@ services:
       JYXIA_OIDC_CLIENT_ID: ${JYXIA_OIDC_CLIENT_ID:-jyxia-backend-dev}
       JYXIA_OIDC_CLIENT_SECRET: ${JYXIA_OIDC_CLIENT_SECRET:-SYNTHETIC_DEV_KEYCLOAK_SECRET_CHANGE_ME}
       JYXIA_OIDC_REDIRECT_URI: ${JYXIA_OIDC_REDIRECT_URI:-http://127.0.0.1:8000/api/v1/auth/callback}
-      JYXIA_OIDC_POST_LOGOUT_REDIRECT_URI: ${JYXIA_OIDC_POST_LOGOUT_REDIRECT_URI:-http://127.0.0.1:8000/}
+      JYXIA_OIDC_POST_LOGOUT_REDIRECT_URI: ${JYXIA_OIDC_POST_LOGOUT_REDIRECT_URI:-http://127.0.0.1:8000/institutional/}
       JYXIA_OIDC_MFA_REQUIRED: "true"
       JYXIA_OIDC_REQUIRE_BOTH_ACR_AND_AMR: "true"
       JYXIA_OIDC_ALLOWED_ACR: ${JYXIA_OIDC_ALLOWED_ACR:-urn:jyxia:loa:mfa}
@@ -94,6 +153,14 @@ services:
     mem_limit: 512m
     tmpfs:
       - "/tmp:size=32m,noexec,nosuid"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - jyxia_internal
+      - jyxia_edge
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/live', timeout=3)"]
       interval: 10s
@@ -108,8 +175,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      backend:
-        condition: service_healthy
+      migrator:
+        condition: service_completed_successfully
     environment:
       PYTHONPATH: /app/backend
       JYXIA_APP_NAME: ${JYXIA_APP_NAME:-JYXIA Institutional Foundation}
@@ -129,6 +196,9 @@ services:
       JYXIA_WORKER_RETRY_BACKOFF_MAX_SECONDS: ${JYXIA_WORKER_RETRY_BACKOFF_MAX_SECONDS:-60.0}
       JYXIA_WORKER_RETRY_JITTER_RATIO: ${JYXIA_WORKER_RETRY_JITTER_RATIO:-0.2}
       JYXIA_WORKER_MAX_JOBS_PER_CYCLE: ${JYXIA_WORKER_MAX_JOBS_PER_CYCLE:-10}
+      JYXIA_WORKER_PDF_SUBPROCESS_ISOLATION: ${JYXIA_WORKER_PDF_SUBPROCESS_ISOLATION:-true}
+      JYXIA_PDF_SUBPROCESS_MAX_MEMORY_MB: ${JYXIA_PDF_SUBPROCESS_MAX_MEMORY_MB:-512}
+      JYXIA_WORKER_HEARTBEAT_PATH: /tmp/jyxia_worker.heartbeat
     volumes:
       - jyxia_synthetic_storage:/var/lib/jyxia/synthetic_storage
     read_only: true
@@ -136,10 +206,34 @@ services:
       - ALL
     security_opt:
       - "no-new-privileges:true"
-    pids_limit: 64
-    mem_limit: 512m
+    pids_limit: 96
+    mem_limit: 768m
     tmpfs:
       - "/tmp:size=32m,noexec,nosuid"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - jyxia_internal
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import pathlib, sys, time; p = pathlib.Path('/tmp/jyxia_worker.heartbeat'); sys.exit(0 if p.is_file() and (time.time() - float(p.read_text(encoding='utf-8').strip())) < 30 else 1)",
+        ]
+      interval: 10s
+      timeout: 3s
+      start_period: 15s
+      retries: 3
+
+networks:
+  jyxia_internal:
+    internal: true
+  jyxia_edge:
 
 volumes:
   jyxia_pgdata:

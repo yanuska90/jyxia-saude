@@ -30,4 +30,5 @@ def get_ready_health(settings: Settings, engine: Engine | None) -> tuple[int, Re
         service=settings.app_name,
         version=settings.app_version,
         database=db_state,  # type: ignore[arg-type]
+        auth_mode="oidc_pkce_mfa_active" if settings.oidc_enabled else "oidc_disabled_dev_test",
     )

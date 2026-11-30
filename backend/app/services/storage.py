@@ -21,14 +21,38 @@ from pathlib import Path
 from typing import BinaryIO, Protocol
 from uuid import uuid4
 
+from app.core.config import Settings
 from app.core.constants import ALLOWED_MIME_TYPES, DEFAULT_MAX_DOCUMENT_BYTES, StorageDriver
 from app.core.logging import LOGGER_NAME, build_safe_log_extra
 from app.schemas.tenant import validate_safe_original_filename
 
 logger = logging.getLogger(LOGGER_NAME)
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _tighten_dir_permissions(path: Path) -> None:
+    """Apply restrictive 0o700 permissions on POSIX filesystems without failing on Windows."""
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
 
 _PDF_HEADER_RE = re.compile(rb"^%PDF-(?:1\.[0-7]|2\.0)[\r\n\s]")
+_PDF_HEX_ESCAPE_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
+_PDF_DANGEROUS_CONSTRUCT_RE = re.compile(
+    rb"/(?:JavaScript|JS|OpenAction|AA|Launch|EmbeddedFile|EmbeddedFiles|XFA|RichMedia|SubmitForm|ImportData)(?![A-Za-z0-9_])"
+)
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PNG_MAX_DIMENSION = 16_384
+_PNG_MAX_PIXELS = 64_000_000
+_PNG_VALID_BIT_DEPTHS_BY_COLOR_TYPE: dict[int, frozenset[int]] = {
+    0: frozenset({1, 2, 4, 8, 16}),
+    2: frozenset({8, 16}),
+    3: frozenset({1, 2, 4, 8}),
+    4: frozenset({8, 16}),
+    6: frozenset({8, 16}),
+}
 _SAFE_ORG_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-_]{0,63}$")
 _SAFE_KEY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9\-_]{0,63}/[a-f0-9]{32}\.(pdf|png)$")
 
@@ -165,9 +189,46 @@ class DocumentStoragePort(Protocol):
     ) -> None: ...
 
 
+def _decode_pdf_hex_name_escapes(raw: bytes) -> bytes:
+    if b"#" not in raw:
+        return raw
+    return _PDF_HEX_ESCAPE_RE.sub(lambda m: bytes([int(m.group(1), 16)]), raw)
+
+
+def _reject_dangerous_pdf_constructs(data: bytes) -> None:
+    """Reject active/scriptable/embedded PDF constructs fail-closed (JYXIA-AUD-004)."""
+    normalized = _decode_pdf_hex_name_escapes(data)
+    match = _PDF_DANGEROUS_CONSTRUCT_RE.search(normalized)
+    if match is not None:
+        token = match.group(0).decode("ascii", errors="replace")
+        raise StorageValidationError(
+            f"PDF payload contains prohibited active or embedded construct ({token})."
+        )
+
+
+def _validate_png_ihdr(ihdr_data: bytes) -> None:
+    if len(ihdr_data) != 13:
+        raise StorageValidationError("PNG IHDR chunk must be exactly 13 bytes.")
+    width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
+        "!IIBBBBB", ihdr_data
+    )
+    if width == 0 or height == 0:
+        raise StorageValidationError("PNG dimensions must be positive.")
+    if width > _PNG_MAX_DIMENSION or height > _PNG_MAX_DIMENSION or (width * height) > _PNG_MAX_PIXELS:
+        raise StorageValidationError(
+            "PNG dimensions exceed maximum safe pixel limits (anti-decompression-bomb)."
+        )
+    allowed_depths = _PNG_VALID_BIT_DEPTHS_BY_COLOR_TYPE.get(color_type)
+    if allowed_depths is None or bit_depth not in allowed_depths:
+        raise StorageValidationError("PNG IHDR declares unsupported color_type or bit_depth.")
+    if compression != 0 or filter_method != 0 or interlace not in (0, 1):
+        raise StorageValidationError("PNG IHDR declares invalid compression, filter, or interlace method.")
+
+
 def _validate_pdf_bytes(content: bytes) -> None:
     if len(content) < 20 or not _PDF_HEADER_RE.match(content):
         raise StorageValidationError("PDF payload failed %PDF- version header validation.")
+    _reject_dangerous_pdf_constructs(content)
     tail = content[-1024:]
     eof_idx = tail.rfind(b"%%EOF")
     if eof_idx == -1:
@@ -182,6 +243,7 @@ def _validate_png_bytes(content: bytes) -> None:
         raise StorageValidationError("PNG payload failed binary header validation.")
     pos = len(_PNG_MAGIC)
     chunk_count = 0
+    saw_idat = False
     saw_iend = False
     while pos + 12 <= len(content):
         length, ctype = struct.unpack("!I4s", content[pos : pos + 8])
@@ -195,9 +257,9 @@ def _validate_png_bytes(content: bytes) -> None:
         if chunk_count == 0:
             if ctype != b"IHDR" or length != 13:
                 raise StorageValidationError("PNG must start with valid IHDR chunk.")
-            width, height = struct.unpack("!II", chunk_data[:8])
-            if width == 0 or height == 0:
-                raise StorageValidationError("PNG dimensions must be positive.")
+            _validate_png_ihdr(chunk_data)
+        elif ctype == b"IDAT":
+            saw_idat = True
         chunk_count += 1
         pos = end_data + 4
         if ctype == b"IEND":
@@ -205,16 +267,19 @@ def _validate_png_bytes(content: bytes) -> None:
                 raise StorageValidationError("PNG IEND chunk must have zero length.")
             saw_iend = True
             break
+    if not saw_idat:
+        raise StorageValidationError("PNG payload missing mandatory IDAT image data chunk.")
     if not saw_iend or pos != len(content):
         raise StorageValidationError("PNG payload missing valid terminal IEND boundary.")
 
 
 class _PdfStreamValidator:
-    """Incremental O(1)-memory validator for PDF header and terminal %%EOF trailer structure."""
+    """Incremental O(1)-memory validator for PDF header, active-content blocklist, and %%EOF."""
 
     def __init__(self) -> None:
         self._header = bytearray()
         self._tail = bytearray()
+        self._scan_overlap = b""
         self._total_len = 0
         self._header_checked = False
 
@@ -229,6 +294,9 @@ class _PdfStreamValidator:
             if not _PDF_HEADER_RE.match(bytes(self._header)):
                 raise StorageValidationError("PDF payload failed %PDF- version header validation.")
             self._header_checked = True
+        window = self._scan_overlap + chunk
+        _reject_dangerous_pdf_constructs(window)
+        self._scan_overlap = window[-64:]
         self._tail.extend(chunk)
         if len(self._tail) > 2048:
             del self._tail[:-1024]
@@ -248,7 +316,7 @@ class _PdfStreamValidator:
 
 
 class _PngStreamValidator:
-    """Incremental O(1)-memory chunk and CRC-32 state machine validator for PNG streams."""
+    """Incremental O(1)-memory chunk, IHDR bounds, IDAT, and CRC-32 validator for PNG streams."""
 
     _STATE_MAGIC = 0
     _STATE_CHUNK_HEADER = 1
@@ -265,6 +333,7 @@ class _PngStreamValidator:
         self._chunk_remaining = 0
         self._chunk_crc = 0
         self._ihdr_buf = bytearray()
+        self._saw_idat = False
         self._saw_iend = False
         self._total_len = 0
 
@@ -301,6 +370,8 @@ class _PngStreamValidator:
                             raise StorageValidationError("PNG must start with valid IHDR chunk.")
                     if ctype == b"IEND" and length != 0:
                         raise StorageValidationError("PNG IEND chunk must have zero length.")
+                    if ctype == b"IDAT":
+                        self._saw_idat = True
                     self._chunk_len = length
                     self._chunk_type = ctype
                     self._chunk_remaining = length
@@ -320,9 +391,7 @@ class _PngStreamValidator:
                 idx += take
                 if self._chunk_remaining == 0:
                     if self._chunk_count == 0:
-                        width, height = struct.unpack("!II", bytes(self._ihdr_buf[:8]))
-                        if width == 0 or height == 0:
-                            raise StorageValidationError("PNG dimensions must be positive.")
+                        _validate_png_ihdr(bytes(self._ihdr_buf))
                     self._state = self._STATE_CHUNK_CRC
 
             elif self._state == self._STATE_CHUNK_CRC:
@@ -346,6 +415,8 @@ class _PngStreamValidator:
                 raise StorageValidationError("PNG payload missing valid terminal IEND boundary.")
 
     def finalize(self) -> None:
+        if not self._saw_idat:
+            raise StorageValidationError("PNG payload missing mandatory IDAT image data chunk.")
         if self._total_len < 33 or not self._saw_iend or self._state != self._STATE_DONE:
             raise StorageValidationError("PNG payload missing valid terminal IEND boundary.")
 
@@ -560,6 +631,8 @@ class _ControlledStorageStreamWriter:
 
             storage_key = f"{self._safe_org}/{uuid4().hex}.{self._detected_ext}"
             target_raw = self._storage.root_dir / storage_key
+            _reject_symlink_chain(self._tmp_path, boundary=self._storage.root_dir)
+            _reject_symlink_chain(target_raw, boundary=self._storage.root_dir)
             if target_raw.exists() or target_raw.is_symlink():
                 raise StorageValidationError(
                     "Generated storage key unexpectedly exists; refusing overwrite."
@@ -568,6 +641,7 @@ class _ControlledStorageStreamWriter:
             if not target_path.is_relative_to(self._org_dir):
                 raise StorageValidationError("Path traversal attempt rejected by storage boundary.")
 
+            _reject_symlink_chain(target_path, boundary=self._storage.root_dir)
             os.replace(self._tmp_path, target_path)
             self._tmp_path = None
             self._closed = True
@@ -684,7 +758,9 @@ class LocalControlledSyntheticStorage:
         org_dir = org_raw.resolve()
         if not org_dir.is_relative_to(self.root_dir):
             raise StorageValidationError("Organization directory escaped storage boundary.")
-        org_dir.mkdir(parents=True, exist_ok=True)
+        org_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _tighten_dir_permissions(self.root_dir)
+        _tighten_dir_permissions(org_dir)
         _reject_symlink_chain(org_dir, boundary=self.root_dir)
         return safe_org, org_dir
 
@@ -781,6 +857,9 @@ class LocalControlledSyntheticStorage:
             if hasher.hexdigest() != expected_sha or tmp_path.stat().st_size != len(content):
                 raise StorageIntegrityError("Post-write digest/size verification failed.")
 
+            _reject_symlink_chain(tmp_path, boundary=self.root_dir)
+            _reject_symlink_chain(target_raw, boundary=self.root_dir)
+            _reject_symlink_chain(target_path, boundary=self.root_dir)
             os.replace(tmp_path, target_path)
             tmp_path = None
             _reject_symlink_chain(target_path, boundary=self.root_dir)
@@ -1035,7 +1114,8 @@ class LocalControlledSyntheticStorage:
 
         derived_dir_raw = org_dir / "derived"
         _reject_symlink_chain(derived_dir_raw, boundary=self.root_dir)
-        derived_dir_raw.mkdir(parents=True, exist_ok=True)
+        derived_dir_raw.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _tighten_dir_permissions(derived_dir_raw)
         _reject_symlink_chain(derived_dir_raw, boundary=self.root_dir)
         derived_dir = derived_dir_raw.resolve()
         if not derived_dir.is_relative_to(org_dir):
@@ -1043,7 +1123,9 @@ class LocalControlledSyntheticStorage:
 
         artifact_name = f"{safe_run}_{uuid4().hex[:12]}.json"
         artifact_key = f"{safe_org}/derived/{artifact_name}"
-        target_path = (derived_dir / artifact_name).resolve()
+        target_raw = derived_dir / artifact_name
+        _reject_symlink_chain(target_raw, boundary=self.root_dir)
+        target_path = target_raw.resolve()
         if not target_path.is_relative_to(derived_dir):
             raise StorageValidationError("Derived artifact path escaped tenant directory.")
 
@@ -1067,6 +1149,9 @@ class LocalControlledSyntheticStorage:
                 os.fsync(tmp.fileno())
             if hasher.hexdigest() != expected_sha or tmp_path.stat().st_size != len(payload_bytes):
                 raise StorageIntegrityError("Post-write digest verification failed for derived artifact.")
+            _reject_symlink_chain(tmp_path, boundary=self.root_dir)
+            _reject_symlink_chain(target_raw, boundary=self.root_dir)
+            _reject_symlink_chain(target_path, boundary=self.root_dir)
             os.replace(tmp_path, target_path)
             tmp_path = None
             _reject_symlink_chain(target_path, boundary=self.root_dir)
@@ -1122,3 +1207,18 @@ class LocalControlledSyntheticStorage:
                 "Compensating cleanup could not unlink derived artifact.",
                 extra=build_safe_log_extra(organization_id=safe_org),
             )
+
+
+def build_default_storage(settings: Settings) -> LocalControlledSyntheticStorage:
+    """Build controlled synthetic storage enforcing outside-repo boundary and dev/test gate."""
+    raw_root = Path(settings.storage_root)
+    resolved_root = raw_root if raw_root.is_absolute() else (_REPO_ROOT / raw_root)
+    storage_enabled = bool(
+        settings.allow_local_synthetic_storage and settings.env in {"development", "test"}
+    )
+    return LocalControlledSyntheticStorage(
+        resolved_root,
+        enabled=storage_enabled,
+        max_bytes=settings.max_document_bytes,
+        forbidden_parent_dir=_REPO_ROOT,
+    )

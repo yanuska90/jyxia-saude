@@ -42,6 +42,7 @@ from pdfminer.pdftypes import PDFException
 from pdfminer.psparser import PSException
 
 from app.core.constants import (
+    CANONICAL_LATERALITY_MAP,
     DEFAULT_PDF_EXTRACTION_TIMEOUT_SECONDS,
     DEFAULT_PDF_MAX_BLOCKS_PER_PAGE,
     DEFAULT_PDF_MAX_COMPLEXITY_OBJECTS,
@@ -95,20 +96,7 @@ _KNOWN_DOC_TYPES: dict[str, str] = {
 }
 
 _LATERALITY_CANONICAL: dict[str, str] = {
-    "od": "OD",
-    "olho direito": "OD",
-    "olho direito (od)": "OD",
-    "oe": "OE",
-    "olho esquerdo": "OE",
-    "olho esquerdo (oe)": "OE",
-    "ao": "AO",
-    "ambos os olhos": "AO",
-    "ambos olhos": "AO",
-    "bilateral": "AO",
-    "ao (ambos os olhos)": "AO",
-    "od e oe": "AO",
-    "nao aplicavel": "NA",
-    "nao se aplica": "NA",
+    key: canon[0] for key, canon in CANONICAL_LATERALITY_MAP.items()
 }
 
 
@@ -515,7 +503,7 @@ def _contains_image_object(item: Any, *, depth: int = 0) -> bool:
     if isinstance(item, LTImage):
         return True
     if isinstance(item, LTFigure):
-        return any(_contains_image_object(sub, depth=depth + 1) for sub in item) or True
+        return any(_contains_image_object(sub, depth=depth + 1) for sub in item)
     if hasattr(item, "__iter__") and not isinstance(item, (LTChar, LTAnno)):
         return any(_contains_image_object(sub, depth=depth + 1) for sub in item)
     return False
@@ -663,10 +651,14 @@ def _parse_explicit_fields_from_pages(
     system_ambiguous = False
     if "procedure_code_system" in candidates_by_key:
         sys_cands = candidates_by_key["procedure_code_system"]
-        sys_norms = {c.normalized_value for c in sys_cands if c.norm_ok and c.normalized_value}
-        if len(sys_norms) == 1 and all(c.norm_ok for c in sys_cands):
-            resolved_system = next(iter(sys_norms))
-        elif len(sys_norms) > 1:
+        sys_norms_ci = {
+            c.normalized_value.upper(): c.normalized_value
+            for c in sys_cands
+            if c.norm_ok and c.normalized_value
+        }
+        if len(sys_norms_ci) == 1 and all(c.norm_ok for c in sys_cands):
+            resolved_system = next(iter(sys_norms_ci.values()))
+        elif len(sys_norms_ci) > 1:
             system_ambiguous = True
 
     fields: list[ExtractedFieldPayload] = []
@@ -782,15 +774,17 @@ def _parse_explicit_fields_from_pages(
 
         # Cross-field non-inference invariant: never transform codes without identified system.
         if field_key == "procedure_code":
-            inline_systems = {c.inline_system for c in cands if c.inline_system}
+            inline_systems_ci = {
+                c.inline_system.upper(): c.inline_system for c in cands if c.inline_system
+            }
             effective_system = resolved_system
-            if effective_system is None and len(inline_systems) == 1:
-                effective_system = next(iter(inline_systems))
+            if effective_system is None and len(inline_systems_ci) == 1:
+                effective_system = next(iter(inline_systems_ci.values()))
 
-            if system_ambiguous or len(inline_systems) > 1 or (
+            if system_ambiguous or len(inline_systems_ci) > 1 or (
                 resolved_system is not None
-                and inline_systems
-                and resolved_system not in inline_systems
+                and inline_systems_ci
+                and resolved_system.upper() not in inline_systems_ci
             ):
                 fields.append(
                     ExtractedFieldPayload(
@@ -948,6 +942,7 @@ def extract_pdf_document(
         word_margin=0.1,
         boxes_flow=0.5,
         detect_vertical=True,
+        all_texts=True,
     )
     rsrcmgr = PDFResourceManager(caching=True)
     device = PDFPageAggregator(rsrcmgr, laparams=laparams)
@@ -966,6 +961,15 @@ def extract_pdf_document(
                 "PDF extraction exceeded configured processing time limit.",
             )
 
+    def _as_box4(raw: Any, label: str) -> tuple[float, float, float, float]:
+        vals = tuple(float(v) for v in raw)
+        if len(vals) != 4:
+            raise PdfExtractionError(
+                "PDF_CORRUPTED",
+                f"PDF {label} does not contain 4 numeric coordinates.",
+            )
+        return (vals[0], vals[1], vals[2], vals[3])
+
     try:
         raw_pages = PDFPage.create_pages(doc)
         for page_index, pdf_page in enumerate(raw_pages, start=1):
@@ -976,8 +980,8 @@ def extract_pdf_document(
                     f"PDF exceeds maximum allowed page count ({cfg.max_pages}).",
                 )
 
-            mediabox = tuple(float(v) for v in pdf_page.mediabox)
-            cropbox_raw = tuple(float(v) for v in (pdf_page.cropbox or pdf_page.mediabox))
+            mediabox = _as_box4(pdf_page.mediabox, "mediabox")
+            cropbox_raw = _as_box4(pdf_page.cropbox or pdf_page.mediabox, "cropbox")
             rotation = (int(pdf_page.rotate or 0) + 360) % 360
             crop_lt_bbox = _compute_crop_in_ltpage_space(
                 mediabox=mediabox,
@@ -1004,61 +1008,77 @@ def extract_pdf_document(
             page_invalid_bboxes = 0
             raw_line_items: list[tuple[int, LTTextLine]] = []
 
-            for element in lt_page:
-                complexity_count += 1
-                if complexity_count > cfg.max_complexity_objects:
-                    raise PdfExtractionError(
-                        "PDF_COMPLEXITY_LIMIT_EXCEEDED",
-                        "PDF layout complexity exceeds maximum configured object ceiling.",
-                    )
-                _check_timeout()
-
-                if _contains_image_object(element):
-                    has_image = True
-
-                if isinstance(element, LTTextBox):
-                    block_idx = len(page_blocks)
-                    if block_idx >= cfg.max_blocks_per_page:
+            def _collect_layout_elements(container: Any, *, depth: int = 0) -> None:
+                nonlocal complexity_count, has_image, page_invalid_bboxes
+                if depth > 8:
+                    return
+                for element in container:
+                    complexity_count += 1
+                    if complexity_count > cfg.max_complexity_objects:
                         raise PdfExtractionError(
-                            "PDF_BLOCK_LIMIT_EXCEEDED",
-                            "PDF page exceeds maximum configured text blocks ceiling.",
+                            "PDF_COMPLEXITY_LIMIT_EXCEEDED",
+                            "PDF layout complexity exceeds maximum configured object ceiling.",
                         )
-                    block_text = _normalize_whitespace_nfc(element.get_text())
-                    block_raw_box = tuple(float(v) for v in element.bbox)
-                    try:
-                        block_norm_box = normalize_ltpage_bbox_to_viewport(
-                            raw_bbox=block_raw_box,
-                            crop_lt_bbox=crop_lt_bbox,
-                        )
-                        page_blocks.append(
-                            ExtractedBlockElement(
-                                page_number=page_index,
-                                block_index=block_idx,
-                                text=block_text,
-                                raw_bbox=block_raw_box,
-                                normalized_bbox=block_norm_box,
-                                bbox_valid=True,
-                            )
-                        )
-                    except (InvalidBoundingBoxError, ValueError) as exc:
-                        page_invalid_bboxes += 1
-                        page_blocks.append(
-                            ExtractedBlockElement(
-                                page_number=page_index,
-                                block_index=block_idx,
-                                text=block_text,
-                                raw_bbox=block_raw_box,
-                                normalized_bbox=None,
-                                bbox_valid=False,
-                                bbox_error=str(exc)[:160],
-                            )
-                        )
+                    _check_timeout()
 
-                    for sub in element:
-                        if isinstance(sub, LTTextLine):
-                            raw_line_items.append((block_idx, sub))
-                elif isinstance(element, LTTextLine):
-                    raw_line_items.append((-1, element))
+                    if isinstance(element, LTImage):
+                        has_image = True
+                        continue
+
+                    if isinstance(element, LTFigure):
+                        if _contains_image_object(element):
+                            has_image = True
+                        _collect_layout_elements(element, depth=depth + 1)
+                        continue
+
+                    if _contains_image_object(element):
+                        has_image = True
+
+                    if isinstance(element, LTTextBox):
+                        block_idx = len(page_blocks)
+                        if block_idx >= cfg.max_blocks_per_page:
+                            raise PdfExtractionError(
+                                "PDF_BLOCK_LIMIT_EXCEEDED",
+                                "PDF page exceeds maximum configured text blocks ceiling.",
+                            )
+                        block_text = _normalize_whitespace_nfc(element.get_text())
+                        block_raw_box = _as_box4(element.bbox, "block bbox")
+                        try:
+                            block_norm_box = normalize_ltpage_bbox_to_viewport(
+                                raw_bbox=block_raw_box,
+                                crop_lt_bbox=crop_lt_bbox,
+                            )
+                            page_blocks.append(
+                                ExtractedBlockElement(
+                                    page_number=page_index,
+                                    block_index=block_idx,
+                                    text=block_text,
+                                    raw_bbox=block_raw_box,
+                                    normalized_bbox=block_norm_box,
+                                    bbox_valid=True,
+                                )
+                            )
+                        except (InvalidBoundingBoxError, ValueError) as exc:
+                            page_invalid_bboxes += 1
+                            page_blocks.append(
+                                ExtractedBlockElement(
+                                    page_number=page_index,
+                                    block_index=block_idx,
+                                    text=block_text,
+                                    raw_bbox=block_raw_box,
+                                    normalized_bbox=None,
+                                    bbox_valid=False,
+                                    bbox_error=str(exc)[:160],
+                                )
+                            )
+
+                        for sub in element:
+                            if isinstance(sub, LTTextLine):
+                                raw_line_items.append((block_idx, sub))
+                    elif isinstance(element, LTTextLine):
+                        raw_line_items.append((-1, element))
+
+            _collect_layout_elements(lt_page, depth=0)
 
             collected_lines: list[ExtractedLineElement] = []
             for block_idx, lt_line in raw_line_items:
@@ -1092,7 +1112,7 @@ def extract_pdf_document(
                         "Extracted PDF word count exceeds maximum allowed limit.",
                     )
 
-                line_raw_box = tuple(float(v) for v in lt_line.bbox)
+                line_raw_box = _as_box4(lt_line.bbox, "line bbox")
                 try:
                     line_norm_box = normalize_ltpage_bbox_to_viewport(
                         raw_bbox=line_raw_box,

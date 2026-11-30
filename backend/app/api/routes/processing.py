@@ -790,6 +790,18 @@ def record_document_version_human_review(
     _ = organization_id
     _set_no_store(response)
     ctx = _to_tenant_ctx(auth_ctx)
+    if (
+        payload.policy_version is not None
+        and payload.policy_version != settings.consistency_policy_version
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Unsupported policy_version; active server policy is "
+                f"'{settings.consistency_policy_version}'."
+            ),
+        )
+    effective_policy_version = settings.consistency_policy_version
     try:
         res = InstitutionalService.record_document_version_human_review(
             session,
@@ -802,7 +814,7 @@ def record_document_version_human_review(
             original_value=payload.original_value,
             revised_value=payload.revised_value,
             evidence_reference_id=payload.evidence_reference_id,
-            policy_version=payload.policy_version,
+            policy_version=effective_policy_version,
             enqueue_comparison=payload.enqueue_comparison,
             engine_version=settings.consistency_engine_version,
             max_attempts=settings.worker_max_attempts,
