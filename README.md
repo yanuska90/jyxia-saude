@@ -80,5 +80,85 @@ O repositório mantém separação explícita entre três modalidades funcionais
 
 1. **Clonar o repositório:**
    ```sh
-   git clone [https://github.com/yanuska90/jyxia-saude.git](https://github.com/yanuska90/jyxia-saude.git)
+   git clone https://github.com/yanuska90/jyxia-saude.git
    cd jyxia-saude
+   ```
+
+2. **Executar a Demonstração Pública (Modalidade A — apenas Python 3.13, sem dependências externas):**
+   ```bash
+   python tools/serve_documental.py --bind 127.0.0.1 --port 8000
+   # Acesse http://127.0.0.1:8000/index.html e http://127.0.0.1:8000/demo.html
+   ```
+   (Opcional via container estático endurecido: `docker compose -f compose.documental.yaml up --build`.)
+
+3. **Executar o Laboratório Experimental Local (Modalidade B — restrito a 127.0.0.1):**
+   ```bash
+   python tools/serve_lab.py --bind 127.0.0.1 --port 8099
+   # Acesse http://127.0.0.1:8099/lab/lab-local.html
+   ```
+
+4. **Executar o Protótipo Institucional (Modalidade C):**
+
+   Instalar dependências do backend:
+   ```bash
+   pip install -r backend/requirements-dev.txt
+   ```
+
+   Opção rápida local (SQLite + FastAPI + Worker em subprocesso + casos sintéticos):
+   ```bash
+   python tools/serve_institutional_e2e_harness.py --port 8001
+   ```
+
+   Opção completa em containers (PostgreSQL 16 + migrator one-shot + Keycloak 26.8.2 + Backend + Worker):
+   ```bash
+   docker compose -f compose.institutional.yaml up --build
+   ```
+
+5. **Executar testes e verificações de integridade:**
+   ```bash
+   # Frontend, PDF.js, laboratório e regressão legada (61 testes JS + 11 Python + 8 benchmark)
+   node --test tests/frontend/*.mjs tests/legacy/*.cjs
+   node tests/benchmark/run_benchmark.mjs
+   python -m unittest discover -s tests/legacy -v
+
+   # Higiene de publicação, pacote GitHub Pages (31 arquivos + E2E) e paridade de dependências
+   python tools/check_publication.py
+   python tools/verify_pages_package.py
+   python tools/sync_backend_deps.py --check
+
+   # Backend institucional (lint Ruff + suíte Pytest em SQLite local)
+   ruff check --config backend/pyproject.toml backend tests/backend tools
+   pytest -p no:cacheprovider -c backend/pyproject.toml tests/backend -v -rs
+   ```
+
+---
+
+## Segurança, Validação e Limitações Atuais
+
+**Resumo das validações automatizadas:**
+
+- 61/61 testes JavaScript (Modalidade A, Mozilla PDF.js, Modalidade B, UI institucional e legado v2.x) e 11/11 testes Python legados aprovados;
+- 8/8 casos aprovados no benchmark sintético separado (`development`, `regression` e `reserved_evaluation`);
+- 31/31 arquivos validados no pacote GitHub Pages com 0 vazamentos e E2E completo em navegador headless (320px–1280px, 0 erros de console/rede);
+- 94 passed, 5 skipped no Pytest em fallback SQLite local; 98 passed, 1 skipped em rodada única contra PostgreSQL 16 real via Docker (validando as 13 migrations 0001–0013, separação de 4 roles, `FORCE ROW LEVEL SECURITY` em 16 tabelas e Testes A–L); e 99/99 (zero skips) + Keycloak 26.8.2 TOTP + E2E institucional headless + pip-audit + mypy 2.4.1 aprovados no CI do GitHub Actions na branch `develop`.
+
+**Nota de endurecimento pré-produção** (mapeada em `docs/SEGURANCA.md`): antes de qualquer implantação em ambiente real, está mapeada a migração da propriedade das tabelas e das 30 funções `SECURITY DEFINER` da conta administrativa de bootstrap (`POSTGRES_USER`, superusuária em dev/CI) para uma role dedicada `NOLOGIN NOSUPERUSER NOBYPASSRLS`, além da inclusão explícita de `pg_temp` ao final do `search_path` (`pg_catalog, public, pg_temp`).
+
+**Limitações explícitas:**
+
+- **Dados 100% sintéticos:** todos os exemplos, fixtures e testes são fictícios; nenhum dado real de paciente é utilizado ou aceito.
+- **Escopo estritamente administrativo:** a JYXIA não substitui MV, Tasy ou prontuário eletrônico (PEP), e não realiza diagnóstico, prescrição, triagem ou liberação clínica (`administrative_only=true`, `clinical_approval=false`).
+- **Fora do escopo atual (evolução futura):** sem OCR para imagens/scans, sem IA generativa/LLM, sem armazenamento S3/KMS, sem auditoria WORM/SIEM externa, sem antivírus/CDR, sem store distribuído de rate limit (Redis), sem conectores FHIR/RNDS/TISS/PEP ativos, sem pesquisa empírica em campo (0 entrevistas e 0 pilotos hospitalares realizados), sem arquivo LICENSE formal definido pelos titulares e não pronto para produção hospitalar.
+
+---
+
+## Autores
+
+- **Yanuska** (@yanuska90) — Cofundadora e idealizadora da JYXIA.
+- **João Emanuel** — Cofundador e coautor técnico da JYXIA.
+
+---
+
+## Propósito
+
+A JYXIA foi desenvolvida para o **Hack Brasil 2026** (trilha Saúde & bem-estar) com o objetivo de oferecer uma camada complementar, verificável e transparente para a conferência documental pré-operatória, reduzindo a opacidade do cruzamento manual de arquivos externos enquanto mantém a evidência na página original e a decisão sempre sob revisão humana.
