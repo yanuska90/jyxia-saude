@@ -127,8 +127,8 @@
 <a class="skip" href="#main">Pular para o conteúdo</a>
 <header class="top">
   <a class="brand" href="index.html" aria-label="JYXIA início"><span class="brand-symbol">J</span>JYXIA<span class="brand-sub">INTELIGÊNCIA DOCUMENTAL</span></a>
-  <input type="checkbox" id="nav-toggle" class="nav-toggle" aria-hidden="true">
-  <label for="nav-toggle" class="nav-burger" role="button" tabindex="0" aria-label="Abrir ou fechar menu de navegação">
+  <input type="checkbox" id="nav-toggle" class="nav-toggle" aria-label="Abrir ou fechar menu de navegação">
+  <label for="nav-toggle" class="nav-burger">
     <svg class="burger-icon" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
       <line class="line-1" x1="3" y1="6" x2="21" y2="6" />
       <line class="line-2" x1="3" y1="12" x2="21" y2="12" />
@@ -171,7 +171,7 @@
       <span class="check">✓</span>
       <div><strong>Informação localizada</strong><small>Revisão humana obrigatória e separada</small></div>
     </div>
-    <div class="flow-labels"><span>Receber</span><span>Conferir</span><span>Revisar ou abster</span></div>
+    <div class="flow-labels"><span>Receber</span> <span aria-hidden="true">·</span> <span>Conferir</span> <span aria-hidden="true">·</span> <span>Revisar ou abster</span></div>
   </div>
 </section>
 
@@ -274,13 +274,13 @@
     <p class="eyebrow">EXEMPLO DE ALERTA ADMINISTRATIVO</p>
     <h3>Identidade divergente</h3>
     <dl>
-      <dt>Motivo</dt>
+      <dt>Motivo: </dt>
       <dd>Os dados do paciente no arquivo divergem do cadastro ativo ou são insuficientes para confirmar o vínculo.</dd>
-      <dt>Evidência na origem</dt>
+      <dt>Evidência na origem: </dt>
       <dd>O documento vai para quarentena e exibe os campos extraídos lado a lado com a página original.</dd>
-      <dt>Próximo passo</dt>
+      <dt>Próximo passo: </dt>
       <dd>Conferir o trecho original com “Abrir documento” e solicitar o arquivo correto. O vínculo automático ao caso fica bloqueado.</dd>
-      <dt>Acompanhamento</dt>
+      <dt>Acompanhamento: </dt>
       <dd>A equipe registra responsável, prazo e justificativa até a retirada ou substituição do documento.</dd>
     </dl>
     <p class="fine">Exemplo administrativo com dados fictícios. Não realiza diagnóstico nem decisão clínica.</p>
@@ -437,7 +437,7 @@
     <a class="button" href="demo.html">Testar Demonstração Interativa <span aria-hidden="true">↗</span></a>
   </div>
   <div class="resources">
-    <a href="https://github.com/yanuska90/jyxia-saude"><strong>Código e documentação completa</strong><span>Demo v3.2.0 (35 arquivos) · Laboratório local · Protótipo institucional v0.2.0 · GitHub ↗</span></a>
+    <a href="https://github.com/yanuska90/jyxia-saude"><strong>Código e documentação completa</strong><span>Demo v3.2.0 (36 arquivos) · Laboratório local · Protótipo institucional v0.2.0 · GitHub ↗</span></a>
     <a href="https://github.com/yanuska90/jyxia-saude/blob/main/docs/VALIDACAO_DOCUMENTAL.md"><strong>Plano e registro de validação</strong><span>61 testes JS, 11 Python legados, benchmark 8/8, 99 Pytest no backend e plano de campo · docs/VALIDACAO_DOCUMENTAL.md ↗</span></a>
     <a href="assets/fixtures-jyxia.zip"><strong>18 arquivos fictícios para teste</strong><span>PDFs, imagem ilegível e cadastro sintético · ZIP ↓</span></a>
     <a href="assets/Projeto_JYXIA_Inteligencia_Documental_v3.docx"><strong>Documento técnico da versão 3.2.0</strong><span>Escopo, modalidades e limites documentados · DOCX ↗</span></a>
