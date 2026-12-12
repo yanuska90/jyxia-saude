@@ -13,8 +13,8 @@ A **JYXIA** é uma camada de *Clinical Document Intelligence* focada em *Preoper
 
 ## Acesso ao Projeto
 
-- **Site Explicativo:** https://yanuska90.github.io/jyxia-saude/
-- **Demonstração Interativa (sem login):** https://yanuska90.github.io/jyxia-saude/demo.html
+- **Site Explicativo:** https://jyxia-saude-public.vercel.app/
+- **Demonstração Interativa (sem login):** https://jyxia-saude-public.vercel.app/demo.html
 - **Repositório Público:** https://github.com/yanuska90/jyxia-saude
 
 *Nota:* O site público é empacotado a partir de `frontend/public/` na raiz do GitHub Pages pelo workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml), incluindo `robots.txt`, `sitemap.xml` e `llms.txt`. Os 18 arquivos sintéticos de teste também estão disponíveis em [`frontend/public/assets/fixtures-jyxia.zip`](frontend/public/assets/fixtures-jyxia.zip).
