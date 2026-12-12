@@ -1101,7 +1101,7 @@ def test_end_to_end_pipeline_benchmark_with_15_fixtures_history_and_rls(
     # Also run with NEW engine_version ("3.3.5") -> preserves previous assessments and creates #3!
     settings_v2 = env["settings"].model_copy(update={"consistency_engine_version": "3.3.5"})
     app_v2 = create_app(settings_v2)
-    w_v2 = ProcessingWorker(create_session_factory(worker_engine), storage, settings_v2, worker_id="wrk-335")
+    w_v2 = ProcessingWorker(create_session_factory(worker_engine), storage, settings_v2, worker_id="wrk-335", reference_date_provider=lambda: date(2026, 11, 20))
     with TestClient(app_v2) as client:
         client.cookies.set(SESSION_COOKIE_NAME, env["actors"]["reviewer_a"]["session_cookie"])
         client.cookies.set(CSRF_COOKIE_NAME, env["actors"]["reviewer_a"]["csrf_cookie"])
