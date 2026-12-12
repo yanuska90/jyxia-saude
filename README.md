@@ -13,11 +13,11 @@ A **JYXIA** é uma camada de *Clinical Document Intelligence* focada em *Preoper
 
 ## Acesso ao Projeto
 
-- **Site Explicativo:** https://yanuska90.github.io/jyxia-saude/frontend/public/index.html
-- **Demonstração Interativa (sem login):** https://yanuska90.github.io/jyxia-saude/frontend/public/demo.html
+- **Site Explicativo:** https://yanuska90.github.io/jyxia-saude/
+- **Demonstração Interativa (sem login):** https://yanuska90.github.io/jyxia-saude/demo.html
 - **Repositório Público:** https://github.com/yanuska90/jyxia-saude
 
-*Nota:* Na configuração atual do GitHub Pages vinculada à raiz da branch `main`, os endereços funcionais da demonstração pública são os links acima sob `/frontend/public/`. Os 18 arquivos sintéticos de teste também estão disponíveis em [`frontend/public/assets/fixtures-jyxia.zip`](frontend/public/assets/fixtures-jyxia.zip).
+*Nota:* O site público é empacotado a partir de `frontend/public/` na raiz do GitHub Pages pelo workflow [`.github/workflows/pages.yml`](.github/workflows/pages.yml), incluindo `robots.txt`, `sitemap.xml` e `llms.txt`. Os 18 arquivos sintéticos de teste também estão disponíveis em [`frontend/public/assets/fixtures-jyxia.zip`](frontend/public/assets/fixtures-jyxia.zip).
 
 ---
 
@@ -42,7 +42,7 @@ Antes de procedimentos eletivos, pacientes acumulam exames e documentos espalhad
 
 O repositório mantém separação explícita entre três modalidades funcionais e o arquivo histórico congelado:
 
-- **Modalidade A (`frontend/public/`):** demonstração pública estática `v3.2.0` (`31` arquivos na allowlist de publicação do GitHub Pages, `18` fixtures sintéticos validados por SHA-256 e `9` cenários reproduzíveis 100% no navegador).
+- **Modalidade A (`frontend/public/`):** demonstração pública estática `v3.2.0` (`35` arquivos na allowlist de publicação do GitHub Pages, `18` fixtures sintéticos validados por SHA-256 e `9` cenários reproduzíveis 100% no navegador).
 - **Modalidade B (`frontend/lab/` + `tests/benchmark/`):** laboratório experimental local restrito a `localhost` ([`tools/serve_lab.py`](tools/serve_lab.py), ausente do GitHub Pages) com extração geométrica invariante à rotação, aliases explícitos e benchmark sintético separado (`8` casos).
 - **Modalidade C (`backend/` `v0.2.0` + `frontend/institutional/`):** protótipo institucional multi-tenant com FastAPI, PostgreSQL 16 (`13` migrations `0001`–`0013`, `4` roles separadas e `FORCE ROW LEVEL SECURITY` em `16` tabelas), Keycloak `26.8.2` (OIDC PKCE `S256` + MFA obrigatório), worker assíncrono com extração PDF em subprocesso isolado (`pdfminer.six`) e interface same-origin `/institutional/`.
 - **Testes, Ferramentas e Legado:** [`tests/`](tests/) (`61` testes Node de frontend/PDF.js/legado, `11` testes Python legados, `8` casos de benchmark sintético, `99` testes Pytest no backend e suítes E2E via Chrome DevTools Protocol), [`tools/`](tools/) (servidores locais, higiene e verificação de pacote Pages) e [`legacy/v2/`](legacy/v2/) preservado isoladamente apenas para regressão histórica.
@@ -121,7 +121,7 @@ O repositório mantém separação explícita entre três modalidades funcionais
    node tests/benchmark/run_benchmark.mjs
    python -m unittest discover -s tests/legacy -v
 
-   # Higiene de publicação, pacote GitHub Pages (31 arquivos + E2E) e paridade de dependências
+   # Higiene de publicação, pacote GitHub Pages (35 arquivos + E2E) e paridade de dependências
    python tools/check_publication.py
    python tools/verify_pages_package.py
    python tools/sync_backend_deps.py --check
@@ -139,7 +139,7 @@ O repositório mantém separação explícita entre três modalidades funcionais
 
 - 61/61 testes JavaScript (Modalidade A, Mozilla PDF.js, Modalidade B, UI institucional e legado v2.x) e 11/11 testes Python legados aprovados;
 - 8/8 casos aprovados no benchmark sintético separado (`development`, `regression` e `reserved_evaluation`);
-- 31/31 arquivos validados no pacote GitHub Pages com 0 vazamentos e E2E completo em navegador headless (320px–1280px, 0 erros de console/rede);
+- 35/35 arquivos validados no pacote GitHub Pages com 0 vazamentos e E2E completo em navegador headless (320px–1280px, 0 erros de console/rede);
 - 94 passed, 5 skipped no Pytest em fallback SQLite local; 98 passed, 1 skipped em rodada única contra PostgreSQL 16 real via Docker (validando as 13 migrations 0001–0013, separação de 4 roles, `FORCE ROW LEVEL SECURITY` em 16 tabelas e Testes A–L); e 99/99 (zero skips) + Keycloak 26.8.2 TOTP + E2E institucional headless + pip-audit + mypy 2.4.1 aprovados no CI do GitHub Actions na branch `develop`.
 
 **Nota de endurecimento pré-produção** (mapeada em `docs/SEGURANCA.md`): antes de qualquer implantação em ambiente real, está mapeada a migração da propriedade das tabelas e das 30 funções `SECURITY DEFINER` da conta administrativa de bootstrap (`POSTGRES_USER`, superusuária em dev/CI) para uma role dedicada `NOLOGIN NOSUPERUSER NOBYPASSRLS`, além da inclusão explícita de `pg_temp` ao final do `search_path` (`pg_catalog, public, pg_temp`).

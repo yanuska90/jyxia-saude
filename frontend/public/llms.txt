@@ -1,0 +1,43 @@
+# JYXIA — Inteligência Documental em Saúde
+
+> A JYXIA é uma ferramenta de conferência administrativa de documentos pré-operatórios que cruza informações entre arquivos externos e conecta cada dado ou alerta diretamente ao trecho exato na página original do PDF, sob revisão humana obrigatória.
+
+## O que é e para quem foi criada
+
+A JYXIA organiza e confere dossiês documentais recebidos antes de procedimentos eletivos — como solicitações cirúrgicas, laudos de exames, avaliações e termos — para identificar divergências, dados faltantes e pendências antes da véspera da cirurgia.
+
+Foi desenhada para:
+- Equipes administrativas e de agendamento cirúrgico;
+- Navegadores cirúrgicos e coordenação pré-operatória;
+- Hospitais-dia e hospitais privados de médio porte.
+
+Atua como camada complementar ao prontuário eletrônico (PEP/HIS) e **não substitui** sistemas como MV ou Tasy.
+
+## Como funciona
+
+1. **Conferência em quatro eixos:** cruza automaticamente os documentos do caso em **Identidade** (nome, nascimento e identificador), **Procedimento** (descrição e código com sistema declarado), **Lateralidade** (ex.: olho direito vs. olho esquerdo ou não aplicável) e **Temporalidade** (datas de emissão, prazos administrativos e versões substituídas).
+2. **Evidência na página original:** cada informação extraída e cada pendência aponta para a posição exata no documento original, exibido lado a lado para conferência rápida.
+3. **Princípio de prudência (abstenção explícita):** quando falta um dado obrigatório, há ambiguidade ou o arquivo é uma imagem ilegível/sem texto selecionável, o sistema se abstém explicitamente e isola o documento em quarentena — nunca adivinha nem inventa valores.
+4. **Revisão humana obrigatória:** nenhuma conclusão é fechada automaticamente. A equipe revisa as fontes, registra decisões e justificativas e acompanha pendências com responsável e prazo.
+
+## Evidências reais e estágio atual
+
+- **Finalista do Hack Brasil 2026 (FMUSP)** — trilha Saúde & Bem-estar.
+- **Demonstração pública aberta (sem login):** 9 cenários testáveis e 18 arquivos sintéticos rodando 100% no navegador.
+- **Qualidade verificável no repositório:** 170+ testes automatizados (61 testes JS de frontend/PDF.js/legado, 11 testes Python legados, 99 testes Pytest no protótipo de backend institucional) e benchmark sintético determinístico 8/8.
+- **Código aberto auditável:** arquitetura, testes, plano de validação de campo e limitações documentados publicamente no GitHub.
+- **Transparência de estágio:** protótipo em validação operando exclusivamente com dados 100% sintéticos; ainda não realizou pilotos hospitalares nem opera em ambiente produtivo real.
+
+## Limites explícitos
+
+- **Apoio estritamente administrativo:** a conferência documental não realiza diagnóstico, prescrição, triagem nem liberação ou contraindicação clínica.
+- **Não substitui o PEP/HIS:** não substitui MV, Tasy ou sistemas hospitalares de gestão.
+- **Demonstração pública:** usa regras determinísticas sobre texto PDF local (sem OCR de imagens, sem reconhecimento visual/criptográfico de assinaturas, sem IA generativa e sem envio de dados para servidor).
+
+## Links canônicos
+
+- [Página inicial da JYXIA](https://yanuska90.github.io/jyxia-saude/)
+- [Demonstração interativa (sem login)](https://yanuska90.github.io/jyxia-saude/demo.html)
+- [Repositório público no GitHub](https://github.com/yanuska90/jyxia-saude)
+- [Plano e registro de validação documental](https://github.com/yanuska90/jyxia-saude/blob/main/docs/VALIDACAO_DOCUMENTAL.md)
+- [Arquitetura técnica](https://github.com/yanuska90/jyxia-saude/blob/main/docs/ARQUITETURA.md)
