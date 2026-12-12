@@ -14,6 +14,7 @@ PUBLIC = {
     'sitemap.xml',
     'llms.txt',
     'documental.css',
+    'demo.css',
     'documental-core.mjs',
     'documental-ui.mjs',
     'documental-manifest.json',
@@ -55,7 +56,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header(
             'Content-Security-Policy',
-            "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         )
         super().end_headers()
 

@@ -64,6 +64,7 @@ jobs:
               "sitemap.xml",
               "llms.txt",
               "documental.css",
+              "demo.css",
               "documental-core.mjs",
               "documental-ui.mjs",
               "documental-manifest.json",
