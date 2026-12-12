@@ -36,8 +36,8 @@ Benefício principal: detectar divergências de paciente, procedimento, lado da 
 
 ## Links canônicos
 
-- [Página inicial da JYXIA](https://jyxia-saude-public.vercel.app/)
-- [Demonstração interativa (sem login)](https://jyxia-saude-public.vercel.app/demo.html)
+- [Página inicial da JYXIA](https://yanuska90.github.io/jyxia-saude/frontend/public/index.html)
+- [Demonstração interativa (sem login)](https://yanuska90.github.io/jyxia-saude/frontend/public/demo.html)
 - [Repositório público no GitHub](https://github.com/yanuska90/jyxia-saude)
 - [Plano e registro de validação documental](https://github.com/yanuska90/jyxia-saude/blob/main/docs/VALIDACAO_DOCUMENTAL.md)
 - [Arquitetura técnica](https://github.com/yanuska90/jyxia-saude/blob/main/docs/ARQUITETURA.md)
